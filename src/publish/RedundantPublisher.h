@@ -11,10 +11,12 @@
 #include <map>
 #include <mutex>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "MoqxrPublisher.h"
 #include "PathQueue.h"
+#include "PathState.h"
 
 namespace moq2ts {
 
@@ -80,8 +82,13 @@ public:
     // Whether the relay of path index has accepted the namespace; false for a
     // path whose output is not a MoqxrPublisher.
     bool pathNamespaceAccepted(int path) const;
+    // Reads whether path index is up (its relay has accepted the namespace in
+    // the current session) and returns the new state when it changed. Called
+    // from the CLI's poll timer, on the thread that prints the lines below.
+    std::optional<bool> observePathState(int path);
     // "path=N sent_objects=… sent_bytes=… dropped_objects=… dropped_bytes=…
-    // queued_bytes=…" for the periodic line, with what moqxr has sent so far.
+    // queued_bytes=… state=up|down reconnects=…" for the periodic line, with
+    // what moqxr has sent so far and the state observePathState() last saw.
     QString pathStatsFields(int path);
     // The fields of the aggregate [stats] and [final] lines, summed over the
     // paths: "sent_objects=… sent_bytes=…" and "pulled_objects=… pulled_bytes=…
@@ -90,7 +97,8 @@ public:
     QString statsFields();
     QString finalFields() const;
     // "path=N pulled_objects=… pulled_bytes=… sent_objects=… sent_bytes=…
-    // dropped_objects=… dropped_bytes=…" for the line printed at exit.
+    // dropped_objects=… dropped_bytes=… state=up|down reconnects=…" for the
+    // line printed at exit.
     QString pathFinalFields(int path) const;
 
 signals:
@@ -115,6 +123,8 @@ private:
         PathQueue queue;
         // What the path pulled and what moqxr sent, from its signals.
         PublishTotals totals;
+        // Up or down, and the reconnections, from observePathState().
+        PathState state;
         // The path's publish of the current call has ended, and how.
         std::atomic<bool> done{false};
         std::atomic<bool> ok{false};

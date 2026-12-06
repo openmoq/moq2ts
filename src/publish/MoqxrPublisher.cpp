@@ -135,13 +135,13 @@ struct LiveResumeState {
 // repeating Groups and waits out the delay. False when a stop request ended
 // the wait.
 template <typename Stopped>
-bool prepareReconnect(LiveResumeState& state, const QString& reason, int attempt, std::chrono::seconds delay,
-                      std::atomic<bool>& running, Stopped stopped) {
+bool prepareReconnect(LiveResumeState& state, const QString& label, const QString& reason, int attempt,
+                      std::chrono::seconds delay, std::atomic<bool>& running, Stopped stopped) {
     // The new connection starts every track at the Group after the last one
     // that the lost connection began.
     state.skipUpTo = state.highestGroup;
-    qWarning("%s; attempt %d failed, connecting to the relay again in %lld s.", qUtf8Printable(reason), attempt,
-             static_cast<long long>(delay.count()));
+    qWarning("%s%s; attempt %d failed, connecting to the relay again in %lld s.",
+             qUtf8Printable(label), qUtf8Printable(reason), attempt, static_cast<long long>(delay.count()));
     const auto deadline = std::chrono::steady_clock::now() + delay;
     while (std::chrono::steady_clock::now() < deadline) {
         if (stopped() || !running.load(std::memory_order_acquire)) {
@@ -480,12 +480,13 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
                 }
                 if (permanent) {
                     // After a working session: monitoring can alarm on this.
-                    qCritical("The relay connection failed with a permanent error (%s): %s.",
+                    qCritical("%sThe relay connection failed with a permanent error (%s): %s.",
+                              qUtf8Printable(m_logLabel),
                               status.failure_kind == FailureKind::kFatal ? "kFatal" : "kEndpointPermanent",
                               status.message.c_str());
                 }
-                if (!prepareReconnect(*state, QString::fromStdString(status.message), m_reconnectPolicy.failedAttempts(), *delay,
-                                      running, isStopped)) {
+                if (!prepareReconnect(*state, m_logLabel, QString::fromStdString(status.message),
+                                      m_reconnectPolicy.failedAttempts(), *delay, running, isStopped)) {
                     return true;   // stopped while waiting
                 }
                 continue;
@@ -536,7 +537,7 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
             }
             const QString unexpectedEnd = unexpectedEndReason(cfg.liveSource, stillRunning, publisherStopped, sourceEnded);
             if (!unexpectedEnd.isEmpty()) {
-                qWarning("%s (%llu Objects sent%s%s).", qUtf8Printable(unexpectedEnd),
+                qWarning("%s%s (%llu Objects sent%s%s).", qUtf8Printable(m_logLabel), qUtf8Printable(unexpectedEnd),
                          static_cast<unsigned long long>(stats.objects_published),
                          stats.last_error.empty() ? "" : "; last error: ", stats.last_error.c_str());
                 // The relay closed the session without an error.
@@ -546,8 +547,8 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
                         emit publishError(giveUpReason(unexpectedEnd));
                         return false;
                     }
-                    if (!prepareReconnect(*state, unexpectedEnd, m_reconnectPolicy.failedAttempts(), *delay, running,
-                                          isStopped)) {
+                    if (!prepareReconnect(*state, m_logLabel, unexpectedEnd, m_reconnectPolicy.failedAttempts(), *delay,
+                                          running, isStopped)) {
                         return true;   // stopped while waiting
                     }
                     continue;
