@@ -582,6 +582,10 @@ if(UNIX AND NOT APPLE)
     target_include_directories(moq2ts-reconnect-policy-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME moq2ts-reconnect-policy-tests COMMAND moq2ts-reconnect-policy-tests)
 
+    add_executable(moq2ts-path-state-tests tests/path_state_test.cpp)
+    target_include_directories(moq2ts-path-state-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME moq2ts-path-state-tests COMMAND moq2ts-path-state-tests)
+
     if(NOT MOQ2TS_BUILD_WITH_MOCK_MOQXR)
         add_executable(moq2ts-relay-unreachable-tests tests/relay_unreachable_test.cpp)
         target_include_directories(moq2ts-relay-unreachable-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

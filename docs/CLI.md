@@ -105,6 +105,15 @@ several `--endpoint` values it prints `[ready] path=N namespace accepted` once
 per relay. A relay that accepts again after a reconnection is not reported
 again. A build without moqxr never prints it.
 
+With several `--endpoint` values, each `[stats] path=N` and `[final] path=N`
+line ends with `state=up|down` and `reconnects=<n>`. A path is up while its relay
+has accepted the namespace in the current session; `reconnects` counts the
+sessions accepted after the first one. moq2ts reads the state every 200 ms and
+prints `[conn] path=N up` or `[conn] path=N down` on stdout when it changes, so a
+session shorter than that may go unseen. The `[final]` line gives the state
+last seen before the stop. Warnings about a path's reconnections start with
+`path=N:`.
+
 About once per second, a live source prints a `[stats]` line on stdout with the
 media totals `objects`, `bytes`, and `groups`, and `sent_objects` and
 `sent_bytes`, which count what moqxr has sent so far over all the connections of
