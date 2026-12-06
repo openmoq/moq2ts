@@ -59,6 +59,7 @@ std::unique_ptr<RedundantPublisher::Path> RedundantPublisher::makePath(int index
                          Qt::DirectConnection);
         // A new connection after a lost one goes on at the next Group, from
         // what the queue receives then: what queued up meanwhile is stale.
+        path->moqxr->setLogLabel(QStringLiteral("path=%1: ").arg(index));
         path->moqxr->setConnectionStartHook([raw](int connection) -> std::optional<QByteArray> {
             if (connection == 0) {
                 return std::nullopt;
