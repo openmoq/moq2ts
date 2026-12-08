@@ -577,6 +577,10 @@ if(UNIX AND NOT APPLE)
              --endpoint mock://local --namespace a --video none.ts)
     set_tests_properties(moq2ts-cli-close-delay PROPERTIES
         PASS_REGULAR_EXPRESSION "--close-delay must be")
+    add_test(NAME moq2ts-cli-cc-algo COMMAND moq2ts-cli --cc-algo bbr2
+             --endpoint mock://local --namespace a --video none.ts)
+    set_tests_properties(moq2ts-cli-cc-algo PROPERTIES
+        PASS_REGULAR_EXPRESSION "--cc-algo must be one of")
 
     add_executable(moq2ts-reconnect-policy-tests tests/reconnect_policy_test.cpp)
     target_include_directories(moq2ts-reconnect-policy-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -592,6 +596,10 @@ if(UNIX AND NOT APPLE)
         target_include_directories(moq2ts-quic-idle-timeout-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(moq2ts-quic-idle-timeout-tests PRIVATE moq2ts-core)
         add_test(NAME moq2ts-quic-idle-timeout-tests COMMAND moq2ts-quic-idle-timeout-tests)
+        add_executable(moq2ts-congestion-control-tests tests/congestion_control_test.cpp)
+        target_include_directories(moq2ts-congestion-control-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(moq2ts-congestion-control-tests PRIVATE moq2ts-core)
+        add_test(NAME moq2ts-congestion-control-tests COMMAND moq2ts-congestion-control-tests)
     endif()
 
     # LivePipeline on a FIFO with source gaps, as SRT ingest feeds it.

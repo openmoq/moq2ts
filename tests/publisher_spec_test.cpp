@@ -225,6 +225,21 @@ int main() {
                   {QStringLiteral("relay.quic_idle_timeout_ms: 500 is neither 0 nor at least 1000.")},
                   "a QUIC idle timeout under 1 s");
 
+    // relay.cc_algo, as --cc-algo: empty (the picoquic default) unless set.
+    {
+        PublisherSpec spec;
+        QString error;
+        ok &= expect(parsePublisherSpec(kExample, &spec, &error) && spec.relay.congestionControl.isEmpty(),
+                     "the congestion controller defaults to none: " + error.toStdString());
+        ok &= expect(parsePublisherSpec(exampleWith(R"("draft": 22)", R"("draft": 22, "cc_algo": "bbr")"), &spec,
+                                        &error) &&
+                         spec.relay.congestionControl == QStringLiteral("bbr"),
+                     "relay.cc_algo parses: " + error.toStdString());
+    }
+    ok &= rejects(exampleWith(R"("draft": 22)", R"("draft": 22, "cc_algo": "BBR")"),
+                  {QStringLiteral("relay.cc_algo: \"BBR\" is not one of newreno, cubic")},
+                  "an unknown congestion controller");
+
     // Unknown keys are refused at every level, by their full path.
     ok &= rejects(exampleWith(R"("segment_bytes": 65536)", R"("segment_bytes": 65536, "segment_byte": 1)"),
                   {QStringLiteral("segment_byte: unknown key")}, "unknown root key");

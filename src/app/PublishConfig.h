@@ -27,6 +27,13 @@ inline constexpr qint64 kMaxAuthTokenType = (qint64{1} << 62) - 1;
 inline constexpr int kMinQuicIdleTimeoutMs = 1000;
 inline constexpr int kMaxQuicIdleTimeoutMs = 600000;
 
+// The congestion controllers that --cc-algo and the configuration accept, by
+// their picoquic names.
+inline QStringList congestionControls() {
+    return {QStringLiteral("newreno"), QStringLiteral("cubic"), QStringLiteral("dcubic"), QStringLiteral("fast"),
+            QStringLiteral("bbr"),     QStringLiteral("bbr1"),  QStringLiteral("prague"), QStringLiteral("c4")};
+}
+
 // The largest --close-delay.
 inline constexpr int kMaxCloseDelayMs = 60000;
 
@@ -89,6 +96,9 @@ struct PublishConfig {
     // The QUIC idle timeout offered to the relay, in ms: a relay that vanished
     // is noticed within it. 0 keeps the moqxr default, 30 s.
     int quicIdleTimeoutMs = 0;
+    // The congestion controller of the relay connection, one of
+    // congestionControls(). Empty keeps the picoquic default, newreno.
+    QString congestionControl;
     // How long the session stays open after the whole source went out, before
     // the publisher closes it (--close-delay; see CloseDelay.h). 0 closes at
     // once.
