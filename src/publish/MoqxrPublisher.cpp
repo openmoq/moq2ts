@@ -172,6 +172,18 @@ void setAwaitSubscriberIndefinitely(Config& config, bool enabled) {
     }
 }
 
+// Returns false when a name is given and the linked moqxr has no
+// EndpointConfig::congestion_control.
+template <typename Endpoint>
+bool setCongestionControl(Endpoint& endpoint, const QString& name) {
+    if constexpr (requires { endpoint.congestion_control; }) {
+        endpoint.congestion_control = name.toStdString();
+        return true;
+    } else {
+        return name.isEmpty();
+    }
+}
+
 #endif
 
 } // namespace
@@ -417,6 +429,14 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
                     return false;
                 }
             }
+            openmoq::publisher::transport::EndpointConfig endpoint = parseEndpoint(cfg.moqEndpoint);
+            endpoint.idle_timeout_ms = static_cast<std::uint32_t>(cfg.quicIdleTimeoutMs);
+            if (!setCongestionControl(endpoint, cfg.congestionControl)) {
+                emit publishError(QStringLiteral("The moqxr in this build cannot choose the congestion controller "
+                                                 "\"%1\"; leave it out to use the default.")
+                                      .arg(cfg.congestionControl));
+                return false;
+            }
             auto activePublisher = std::make_shared<openmoq::publisher::Publisher>(publisherConfig);
             {
                 QMutexLocker locker(&m_mutex);
@@ -425,8 +445,6 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
 
             openmoq::publisher::transport::TlsConfig tls;
             tls.insecure_skip_verify = cfg.insecure;
-            openmoq::publisher::transport::EndpointConfig endpoint = parseEndpoint(cfg.moqEndpoint);
-            endpoint.idle_timeout_ms = static_cast<std::uint32_t>(cfg.quicIdleTimeoutMs);
             const auto status = activePublisher->publish_live_objects(source, endpoint, tls, false);
             // Every connection that carried Objects counts, also one that a
             // PAT change ends without a failure. So does one that stayed up
