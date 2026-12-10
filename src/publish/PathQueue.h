@@ -159,6 +159,18 @@ public:
         return catalog;
     }
 
+    // For a path that joins a publish already under way: drops the rest of
+    // the Group each media track is in (lastGroups, as the producer last
+    // pushed them), with its timeline Objects, so that the path starts at the
+    // next Group of each track. Call before the first push.
+    void startAfter(const std::map<QString, std::uint64_t>& lastGroups) {
+        std::lock_guard lock(m_mutex);
+        for (const auto& [track, group] : lastGroups) {
+            m_dropping[track] = group;
+            m_lastGroup[track] = group;
+        }
+    }
+
     Counters counters() const {
         std::lock_guard lock(m_mutex);
         return Counters{
@@ -171,12 +183,13 @@ public:
         };
     }
 
-private:
+    // A media Object: not a catalog, a timeline Object, or an end marker.
     static bool isMedia(const PublishedObject& object) {
         return !object.endsTrack && !object.endsBroadcast && object.afterTrack.isEmpty() &&
                object.trackName != QLatin1String(kCatalogTrackName);
     }
 
+private:
     // Whether object goes into the queue. Called with m_mutex held.
     bool admit(const PublishedObject& object) {
         if (object.endsTrack || object.endsBroadcast || object.trackName == QLatin1String(kCatalogTrackName)) {
