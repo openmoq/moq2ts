@@ -1,0 +1,188 @@
+# HELP moq_publisher_info Build and settings of the running publisher; always 1.
+# TYPE moq_publisher_info gauge
+moq_publisher_info{version="1.4.0",sdk_version="0.4.26",draft="22",transport="raw_quic",mode="transparent",namespace="live-ch1"} 1
+# HELP moq_publisher_relay_info The relay endpoint of each path; always 1.
+# TYPE moq_publisher_relay_info gauge
+moq_publisher_relay_info{path="0",endpoint="relay-a:4443",namespace="live-ch1"} 1
+moq_publisher_relay_info{path="1",endpoint="relay-b:4443",namespace="live-ch1"} 1
+# HELP moq_publisher_start_time_seconds Unix time the publisher process started.
+# TYPE moq_publisher_start_time_seconds gauge
+moq_publisher_start_time_seconds{namespace="live-ch1"} 1765104000
+# HELP moq_publisher_namespace_accepted 1 while the relay has accepted the namespace in the current session.
+# TYPE moq_publisher_namespace_accepted gauge
+moq_publisher_namespace_accepted{path="0",namespace="live-ch1"} 1
+moq_publisher_namespace_accepted{path="1",namespace="live-ch1"} 0
+# HELP moq_publisher_objects_sent_total Objects accepted by the QUIC send queue, all connections (not acknowledged).
+# TYPE moq_publisher_objects_sent_total counter
+moq_publisher_objects_sent_total{path="0",namespace="live-ch1"} 182344
+moq_publisher_objects_sent_total{path="1",namespace="live-ch1"} 182343
+# HELP moq_publisher_bytes_sent_total Object payload bytes accepted by the QUIC send queue, all connections.
+# TYPE moq_publisher_bytes_sent_total counter
+moq_publisher_bytes_sent_total{path="0",namespace="live-ch1"} 1734410752
+moq_publisher_bytes_sent_total{path="1",namespace="live-ch1"} 1734410751
+# HELP moq_publisher_objects_pulled_total Objects handed to the MoQ library; pulled minus sent is what it did not send.
+# TYPE moq_publisher_objects_pulled_total counter
+moq_publisher_objects_pulled_total{path="0",namespace="live-ch1"} 182350
+moq_publisher_objects_pulled_total{path="1",namespace="live-ch1"} 182350
+# HELP moq_publisher_bytes_pulled_total Object payload bytes handed to the MoQ library.
+# TYPE moq_publisher_bytes_pulled_total counter
+moq_publisher_bytes_pulled_total{path="0",namespace="live-ch1"} 1734411000
+moq_publisher_bytes_pulled_total{path="1",namespace="live-ch1"} 1734411000
+# HELP moq_publisher_media_objects_total Media Objects the TS pipeline produced.
+# TYPE moq_publisher_media_objects_total counter
+moq_publisher_media_objects_total{namespace="live-ch1"} 182000
+# HELP moq_publisher_media_bytes_total Media Object payload bytes the TS pipeline produced.
+# TYPE moq_publisher_media_bytes_total counter
+moq_publisher_media_bytes_total{namespace="live-ch1"} 1734000000
+# HELP moq_publisher_media_groups_total Media Groups started (the random access cadence).
+# TYPE moq_publisher_media_groups_total counter
+moq_publisher_media_groups_total{track="mux.2d1",namespace="live-ch1"} 900
+# HELP moq_publisher_last_object_pulled_timestamp_seconds Unix time the last Object of a media track left the pipeline.
+# TYPE moq_publisher_last_object_pulled_timestamp_seconds gauge
+moq_publisher_last_object_pulled_timestamp_seconds{track="mux.2d1",namespace="live-ch1"} 1765104123.5
+# HELP moq_publisher_reconnects_total Sessions the relay accepted after a lost or failed session (not the attempts in between).
+# TYPE moq_publisher_reconnects_total counter
+moq_publisher_reconnects_total{path="0",namespace="live-ch1"} 0
+moq_publisher_reconnects_total{path="1",namespace="live-ch1"} 2
+# HELP moq_publisher_session_failures_total Relay sessions that ended before the source, by kind.
+# TYPE moq_publisher_session_failures_total counter
+moq_publisher_session_failures_total{path="0",kind="retryable",namespace="live-ch1"} 0
+moq_publisher_session_failures_total{path="0",kind="endpoint_permanent",namespace="live-ch1"} 0
+moq_publisher_session_failures_total{path="0",kind="fatal",namespace="live-ch1"} 0
+moq_publisher_session_failures_total{path="0",kind="cancelled",namespace="live-ch1"} 0
+moq_publisher_session_failures_total{path="0",kind="closed_by_relay",namespace="live-ch1"} 1
+moq_publisher_session_failures_total{path="1",kind="retryable",namespace="live-ch1"} 1
+moq_publisher_session_failures_total{path="1",kind="endpoint_permanent",namespace="live-ch1"} 0
+moq_publisher_session_failures_total{path="1",kind="fatal",namespace="live-ch1"} 0
+moq_publisher_session_failures_total{path="1",kind="cancelled",namespace="live-ch1"} 0
+moq_publisher_session_failures_total{path="1",kind="closed_by_relay",namespace="live-ch1"} 1
+# HELP moq_publisher_path_queue_bytes Payload bytes waiting in a relay path's queue.
+# TYPE moq_publisher_path_queue_bytes gauge
+moq_publisher_path_queue_bytes{path="0",namespace="live-ch1"} 4096
+moq_publisher_path_queue_bytes{path="1",namespace="live-ch1"} 4096
+# HELP moq_publisher_path_dropped_objects_total Objects a slow relay path dropped from its queue (whole Groups).
+# TYPE moq_publisher_path_dropped_objects_total counter
+moq_publisher_path_dropped_objects_total{path="0",namespace="live-ch1"} 3
+moq_publisher_path_dropped_objects_total{path="1",namespace="live-ch1"} 3
+# HELP moq_publisher_path_dropped_bytes_total Payload bytes a slow relay path dropped.
+# TYPE moq_publisher_path_dropped_bytes_total counter
+moq_publisher_path_dropped_bytes_total{path="0",namespace="live-ch1"} 30000
+moq_publisher_path_dropped_bytes_total{path="1",namespace="live-ch1"} 30000
+# HELP moq_publisher_track_objects_sent_total Objects of a track accepted by the QUIC send queue.
+# TYPE moq_publisher_track_objects_sent_total counter
+moq_publisher_track_objects_sent_total{path="0",track="mux.2d1",namespace="live-ch1"} 182000
+moq_publisher_track_objects_sent_total{path="0",track="catalog",namespace="live-ch1"} 3
+moq_publisher_track_objects_sent_total{path="1",track="mux.2d1",namespace="live-ch1"} 182000
+moq_publisher_track_objects_sent_total{path="1",track="catalog",namespace="live-ch1"} 3
+# HELP moq_publisher_track_bytes_sent_total Object payload bytes of a track sent.
+# TYPE moq_publisher_track_bytes_sent_total counter
+moq_publisher_track_bytes_sent_total{path="0",track="mux.2d1",namespace="live-ch1"} 1734000000
+moq_publisher_track_bytes_sent_total{path="0",track="catalog",namespace="live-ch1"} 2100
+moq_publisher_track_bytes_sent_total{path="1",track="mux.2d1",namespace="live-ch1"} 1734000000
+moq_publisher_track_bytes_sent_total{path="1",track="catalog",namespace="live-ch1"} 2100
+# HELP moq_publisher_track_groups_sent_total Groups of a track of which an Object was sent.
+# TYPE moq_publisher_track_groups_sent_total counter
+moq_publisher_track_groups_sent_total{path="0",track="mux.2d1",namespace="live-ch1"} 900
+moq_publisher_track_groups_sent_total{path="0",track="catalog",namespace="live-ch1"} 3
+moq_publisher_track_groups_sent_total{path="1",track="mux.2d1",namespace="live-ch1"} 900
+moq_publisher_track_groups_sent_total{path="1",track="catalog",namespace="live-ch1"} 3
+# HELP moq_publisher_last_object_sent_timestamp_seconds Unix time the last Object of a track was accepted by the QUIC send queue.
+# TYPE moq_publisher_last_object_sent_timestamp_seconds gauge
+moq_publisher_last_object_sent_timestamp_seconds{path="0",track="mux.2d1",namespace="live-ch1"} 1765104123.412
+moq_publisher_last_object_sent_timestamp_seconds{path="1",track="mux.2d1",namespace="live-ch1"} 1765104123.412
+# HELP moq_publisher_objects_skipped_total Objects handed to the MoQ library and not sent, by reason.
+# TYPE moq_publisher_objects_skipped_total counter
+moq_publisher_objects_skipped_total{path="0",track="mux.2d1",reason="no_subscription",namespace="live-ch1"} 5
+moq_publisher_objects_skipped_total{path="0",track="mux.2d1",reason="filtered",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="0",track="mux.2d1",reason="delivery_timeout",namespace="live-ch1"} 1
+moq_publisher_objects_skipped_total{path="0",track="mux.2d1",reason="subgroup_closed",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="0",track="mux.2d1",reason="peer_stop_sending",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="0",track="mux.2d1",reason="other",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="0",track="catalog",reason="no_subscription",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="0",track="catalog",reason="filtered",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="0",track="catalog",reason="delivery_timeout",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="0",track="catalog",reason="subgroup_closed",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="0",track="catalog",reason="peer_stop_sending",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="0",track="catalog",reason="other",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="1",track="mux.2d1",reason="no_subscription",namespace="live-ch1"} 5
+moq_publisher_objects_skipped_total{path="1",track="mux.2d1",reason="filtered",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="1",track="mux.2d1",reason="delivery_timeout",namespace="live-ch1"} 1
+moq_publisher_objects_skipped_total{path="1",track="mux.2d1",reason="subgroup_closed",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="1",track="mux.2d1",reason="peer_stop_sending",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="1",track="mux.2d1",reason="other",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="1",track="catalog",reason="no_subscription",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="1",track="catalog",reason="filtered",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="1",track="catalog",reason="delivery_timeout",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="1",track="catalog",reason="subgroup_closed",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="1",track="catalog",reason="peer_stop_sending",namespace="live-ch1"} 0
+moq_publisher_objects_skipped_total{path="1",track="catalog",reason="other",namespace="live-ch1"} 0
+# HELP moq_publisher_quic_rtt_seconds Smoothed QUIC round-trip time to the relay.
+# TYPE moq_publisher_quic_rtt_seconds gauge
+moq_publisher_quic_rtt_seconds{path="0",namespace="live-ch1"} 0.025
+# HELP moq_publisher_quic_rtt_min_seconds Smallest QUIC round-trip time of the connection.
+# TYPE moq_publisher_quic_rtt_min_seconds gauge
+moq_publisher_quic_rtt_min_seconds{path="0",namespace="live-ch1"} 0.0185
+# HELP moq_publisher_quic_cwnd_bytes QUIC congestion window.
+# TYPE moq_publisher_quic_cwnd_bytes gauge
+moq_publisher_quic_cwnd_bytes{path="0",namespace="live-ch1"} 64000
+# HELP moq_publisher_quic_bytes_in_flight Bytes sent and not yet acknowledged.
+# TYPE moq_publisher_quic_bytes_in_flight gauge
+moq_publisher_quic_bytes_in_flight{path="0",namespace="live-ch1"} 12000
+# HELP moq_publisher_quic_pacing_rate_bytes_per_second QUIC pacing rate.
+# TYPE moq_publisher_quic_pacing_rate_bytes_per_second gauge
+moq_publisher_quic_pacing_rate_bytes_per_second{path="0",namespace="live-ch1"} 2500000
+# HELP moq_publisher_quic_packets_sent_total QUIC packets sent, all connections.
+# TYPE moq_publisher_quic_packets_sent_total counter
+moq_publisher_quic_packets_sent_total{path="0",namespace="live-ch1"} 150000
+moq_publisher_quic_packets_sent_total{path="1",namespace="live-ch1"} 900
+# HELP moq_publisher_quic_packets_lost_total QUIC packets declared lost, all connections.
+# TYPE moq_publisher_quic_packets_lost_total counter
+moq_publisher_quic_packets_lost_total{path="0",namespace="live-ch1"} 42
+moq_publisher_quic_packets_lost_total{path="1",namespace="live-ch1"} 3
+# HELP moq_publisher_subscriptions_active Subscriptions the current session serves.
+# TYPE moq_publisher_subscriptions_active gauge
+moq_publisher_subscriptions_active{path="0",namespace="live-ch1"} 1
+# HELP moq_publisher_session_state 1 for the state the relay session is in, 0 for the others.
+# TYPE moq_publisher_session_state gauge
+moq_publisher_session_state{path="0",state="connecting",namespace="live-ch1"} 0
+moq_publisher_session_state{path="0",state="waiting_for_subscriber",namespace="live-ch1"} 0
+moq_publisher_session_state{path="0",state="publishing",namespace="live-ch1"} 1
+moq_publisher_session_state{path="0",state="reconnecting",namespace="live-ch1"} 0
+moq_publisher_session_state{path="1",state="connecting",namespace="live-ch1"} 0
+moq_publisher_session_state{path="1",state="waiting_for_subscriber",namespace="live-ch1"} 0
+moq_publisher_session_state{path="1",state="publishing",namespace="live-ch1"} 0
+moq_publisher_session_state{path="1",state="reconnecting",namespace="live-ch1"} 1
+# HELP moq_publisher_requests_rejected_total Requests the relay refused, by request and MoQT error code (moqx code names).
+# TYPE moq_publisher_requests_rejected_total counter
+moq_publisher_requests_rejected_total{path="1",request="publish_namespace",code="unauthorized",namespace="live-ch1"} 2
+# HELP moq_publisher_goaway_received_total GOAWAY messages the relay sent.
+# TYPE moq_publisher_goaway_received_total counter
+moq_publisher_goaway_received_total{path="0",namespace="live-ch1"} 0
+moq_publisher_goaway_received_total{path="1",namespace="live-ch1"} 1
+# HELP moq_publisher_srt_connected 1 while an encoder is connected over SRT.
+# TYPE moq_publisher_srt_connected gauge
+moq_publisher_srt_connected{namespace="live-ch1"} 1
+# HELP moq_publisher_srt_rtt_seconds SRT link round-trip time.
+# TYPE moq_publisher_srt_rtt_seconds gauge
+moq_publisher_srt_rtt_seconds{namespace="live-ch1"} 0.0123
+# HELP moq_publisher_srt_buffer_seconds Media held in the SRT receive buffer.
+# TYPE moq_publisher_srt_buffer_seconds gauge
+moq_publisher_srt_buffer_seconds{namespace="live-ch1"} 0.12
+# HELP moq_publisher_srt_packets_received_total SRT packets received, all connections.
+# TYPE moq_publisher_srt_packets_received_total counter
+moq_publisher_srt_packets_received_total{namespace="live-ch1"} 1000000
+# HELP moq_publisher_srt_packets_lost_total SRT packets found missing, all connections.
+# TYPE moq_publisher_srt_packets_lost_total counter
+moq_publisher_srt_packets_lost_total{namespace="live-ch1"} 12
+# HELP moq_publisher_srt_packets_retransmitted_total SRT packets received again, all connections.
+# TYPE moq_publisher_srt_packets_retransmitted_total counter
+moq_publisher_srt_packets_retransmitted_total{namespace="live-ch1"} 10
+# HELP moq_publisher_srt_packets_dropped_total SRT packets that came too late to play and are lost to the stream.
+# TYPE moq_publisher_srt_packets_dropped_total counter
+moq_publisher_srt_packets_dropped_total{namespace="live-ch1"} 0
+# HELP moq_publisher_ingest_dropped_bytes_total TS bytes the publisher discarded because it fell behind its input.
+# TYPE moq_publisher_ingest_dropped_bytes_total counter
+moq_publisher_ingest_dropped_bytes_total{stage="srt_ring",namespace="live-ch1"} 0
+# HELP moq_publisher_source_gaps_total Gaps in the input stream (SRT reconnect, buffer overflow, new caller).
+# TYPE moq_publisher_source_gaps_total counter
+moq_publisher_source_gaps_total{namespace="live-ch1"} 1

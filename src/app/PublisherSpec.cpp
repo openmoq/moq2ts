@@ -319,7 +319,7 @@ bool parsePublisherSpec(const QByteArray& json, PublisherSpec* out, QString* err
     if (!checkKeys(root, QString(),
                    {QStringLiteral("relay"), QStringLiteral("ingest"), QStringLiteral("programs"),
                     QStringLiteral("segment_bytes"), QStringLiteral("timeline"), QStringLiteral("accessible_window_ms"),
-                    QStringLiteral("strict_start")},
+                    QStringLiteral("strict_start"), QStringLiteral("metrics")},
                    error)) {
         return false;
     }
@@ -350,6 +350,25 @@ bool parsePublisherSpec(const QByteArray& json, PublisherSpec* out, QString* err
             return fail(error, QStringLiteral("strict_start: %1 is not true or false.").arg(jsonText(strictStart)));
         }
         spec.strictStart = strictStart.toBool();
+    }
+    if (root.contains(QStringLiteral("metrics"))) {
+        QJsonObject metrics;
+        if (!readObject(root, QStringLiteral("metrics"), QStringLiteral("metrics"), &metrics, error) ||
+            !checkKeys(metrics, QStringLiteral("metrics"), {QStringLiteral("address"), QStringLiteral("port")}, error)) {
+            return false;
+        }
+        qint64 port = 0;
+        if (!readInt(metrics, QStringLiteral("port"), QStringLiteral("metrics.port"), 1, 65535, true, &port, error)) {
+            return false;
+        }
+        spec.metrics.port = static_cast<int>(port);
+        const QJsonValue address = metrics.value(QStringLiteral("address"));
+        if (!address.isUndefined()) {
+            if (!address.isString() || address.toString().isEmpty()) {
+                return fail(error, QStringLiteral("metrics.address: %1 is not an address.").arg(jsonText(address)));
+            }
+            spec.metrics.address = address.toString();
+        }
     }
     if (out != nullptr) {
         *out = spec;

@@ -24,6 +24,7 @@
 #include "openmoq/publisher/live_object.h"
 #include "openmoq/publisher/moq_draft.h"
 #include "openmoq/publisher/publisher_api.h"
+#include "openmoq/publisher/version.h"
 #endif
 
 namespace {
@@ -171,6 +172,56 @@ void setAwaitSubscriberIndefinitely(Config& config, bool enabled) {
         config.await_subscriber_indefinitely = enabled;
     }
 }
+
+// What a moqxr PublisherStats reports beyond the totals depends on the
+// release (openmoq/moqxr: path_quality from #179, the per-track, subscription
+// and relay-answer counters after it). Templates, so that a field the pinned
+// release lacks is never named.
+template <typename Stats>
+constexpr bool kHasTrackStats = requires(const Stats& stats) {
+    stats.tracks;
+    stats.subscriptions_active;
+    stats.requests_rejected;
+    stats.goaway_received;
+};
+
+template <typename Stats>
+constexpr bool kHasPathQuality = requires(const Stats& stats) { stats.path_quality; };
+
+template <typename Stats>
+constexpr bool kHasTracksForwarding = requires(const Stats& stats) { stats.tracks_forwarding; };
+
+double unixSeconds(std::chrono::system_clock::time_point time) {
+    return std::chrono::duration<double>(time.time_since_epoch()).count();
+}
+
+// Adds what a moqxr Publisher reports of one track to a moq2ts total.
+template <typename Track>
+void addTrack(moq2ts::TrackSentMetrics& total, const Track& track) {
+    total.objects += track.objects_published;
+    total.bytes += track.bytes_published;
+    total.groups += track.groups_published;
+    if (track.last_published_at) {
+        const double time = unixSeconds(*track.last_published_at);
+        if (!total.lastSentUnixSeconds || time > *total.lastSentUnixSeconds) {
+            total.lastSentUnixSeconds = time;
+        }
+    }
+    for (std::size_t reason = 0; reason < total.skipped.size() && reason < track.objects_skipped.size(); ++reason) {
+        total.skipped[reason] += track.objects_skipped[reason];
+    }
+}
+
+std::size_t failureKindIndex(openmoq::publisher::transport::FailureKind kind) {
+    using openmoq::publisher::transport::FailureKind;
+    switch (kind) {
+    case FailureKind::kEndpointPermanent: return 1;
+    case FailureKind::kFatal: return 2;
+    case FailureKind::kCancelled: return 3;
+    default: return 0;  // retryable
+    }
+}
+constexpr std::size_t kClosedByRelay = 4;
 
 #endif
 
@@ -421,6 +472,7 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
             {
                 QMutexLocker locker(&m_mutex);
                 m_activePublisher = activePublisher;
+                ++m_connectionSerial;
             }
 
             openmoq::publisher::transport::TlsConfig tls;
@@ -461,10 +513,12 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
                 QMutexLocker locker(&m_mutex);
                 m_sentEndedObjects += static_cast<int64_t>(failedStats.objects_published);
                 m_sentEndedBytes += static_cast<int64_t>(failedStats.bytes_published);
+                foldEndedSdkStats(failedStats);
                 if (m_activePublisher == activePublisher) {
                     m_activePublisher.reset();
                 }
                 locker.unlock();
+                countFailure(failureKindIndex(status.failure_kind));
                 if (!mayReconnect || sourceEnded) {
                     emit publishError(QString::fromStdString(status.message));
                     return false;
@@ -484,10 +538,14 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
                               status.failure_kind == FailureKind::kFatal ? "kFatal" : "kEndpointPermanent",
                               status.message.c_str());
                 }
-                if (!prepareReconnect(*state, QString::fromStdString(status.message), m_reconnectPolicy.failedAttempts(), *delay,
-                                      running, isStopped)) {
+                m_reconnecting.store(true, std::memory_order_relaxed);
+                const bool reconnect = prepareReconnect(*state, QString::fromStdString(status.message),
+                                                        m_reconnectPolicy.failedAttempts(), *delay, running, isStopped);
+                m_reconnecting.store(false, std::memory_order_relaxed);
+                if (!reconnect) {
                     return true;   // stopped while waiting
                 }
+                markReconnectPending();
                 continue;
             }
             // The relay reads the end of the stream before the close (see
@@ -501,13 +559,29 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
             // Only one thread disconnects a Publisher. stop() takes m_activePublisher
             // first when it interrupts a publish; the disconnect here is for the
             // stream that ended on its own.
+            //
+            // The publish has returned, so stats() already holds what this
+            // connection sent, and the disconnect does not change it. Its count
+            // joins those of the connections before it (so that a reconnection
+            // does not start the totals again at 0) in the same locked step that
+            // drops m_activePublisher, as on the failure path: a scrape or
+            // sentSoFar() in between would otherwise count this connection
+            // neither live nor ended, and the counters would go down.
+            const auto stats = activePublisher->stats();
             bool ownsDisconnect = false;
+            int64_t sentObjects = 0;
+            int64_t sentBytes = 0;
             {
                 QMutexLocker locker(&m_mutex);
                 if (m_activePublisher == activePublisher) {
                     m_activePublisher.reset();
                     ownsDisconnect = true;
                 }
+                m_sentEndedObjects += static_cast<int64_t>(stats.objects_published);
+                m_sentEndedBytes += static_cast<int64_t>(stats.bytes_published);
+                foldEndedSdkStats(stats);
+                sentObjects = m_sentEndedObjects;
+                sentBytes = m_sentEndedBytes;
             }
             if (ownsDisconnect) {
                 const auto disconnectStatus = activePublisher->disconnect(0);
@@ -515,19 +589,6 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
                     emit publishError(QString::fromStdString(disconnectStatus.message));
                     return false;
                 }
-            }
-
-            const auto stats = activePublisher->stats();
-            // This connection's count joins those of the ones before it, so that
-            // a reconnection does not start the totals again at 0.
-            int64_t sentObjects = 0;
-            int64_t sentBytes = 0;
-            {
-                QMutexLocker locker(&m_mutex);
-                m_sentEndedObjects += static_cast<int64_t>(stats.objects_published);
-                m_sentEndedBytes += static_cast<int64_t>(stats.bytes_published);
-                sentObjects = m_sentEndedObjects;
-                sentBytes = m_sentEndedBytes;
             }
             // Earlier moqxr releases copy their session counts into stats() only
             // when the publish succeeds; after a failure they are not what it sent.
@@ -539,6 +600,7 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
                 qWarning("%s (%llu Objects sent%s%s).", qUtf8Printable(unexpectedEnd),
                          static_cast<unsigned long long>(stats.objects_published),
                          stats.last_error.empty() ? "" : "; last error: ", stats.last_error.c_str());
+                countFailure(kClosedByRelay);
                 // The relay closed the session without an error.
                 if (mayReconnect && status.ok) {
                     const std::optional<std::chrono::seconds> delay = m_reconnectPolicy.nextDelay(false);
@@ -546,10 +608,14 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
                         emit publishError(giveUpReason(unexpectedEnd));
                         return false;
                     }
-                    if (!prepareReconnect(*state, unexpectedEnd, m_reconnectPolicy.failedAttempts(), *delay, running,
-                                          isStopped)) {
+                    m_reconnecting.store(true, std::memory_order_relaxed);
+                    const bool reconnect = prepareReconnect(*state, unexpectedEnd, m_reconnectPolicy.failedAttempts(),
+                                                            *delay, running, isStopped);
+                    m_reconnecting.store(false, std::memory_order_relaxed);
+                    if (!reconnect) {
                         return true;   // stopped while waiting
                     }
+                    markReconnectPending();
                     continue;
                 }
                 return false;
@@ -582,6 +648,11 @@ bool MoqxrPublisher::publishLiveObjectsMock(const QByteArray& catalog,
         }
     }
 
+    m_mockPublishing.store(true, std::memory_order_relaxed);
+    struct MockPublishingReset {
+        std::atomic<bool>& flag;
+        ~MockPublishingReset() { flag.store(false, std::memory_order_relaxed); }
+    } mockPublishingReset{m_mockPublishing};
     qDebug() << "MOCK MSFTS catalog bytes=" << catalog.size();
     int64_t publisherObjects = 1;
     int64_t publisherBytes = catalog.size();
@@ -657,6 +728,211 @@ bool MoqxrPublisher::namespaceAccepted() const {
         publisher = m_activePublisher;
     }
     return publisher && publisher->stats().namespace_accepted;
+#else
+    return false;
+#endif
+}
+
+#ifdef MOQ2TS_HAS_MOQXR
+template <typename Stats>
+void MoqxrPublisher::foldEndedSdkStats(const Stats& stats) {
+    if constexpr (kHasTrackStats<Stats>) {
+        for (const auto& track : stats.tracks) {
+            TrackSentMetrics& total = m_tracksEnded[track.track_name];
+            total.track = track.track_name;
+            addTrack(total, track);
+        }
+        for (const auto& rejection : stats.requests_rejected) {
+            m_rejectionsEnded[{rejection.request, rejection.code}] += rejection.count;
+        }
+        m_goawayEnded += stats.goaway_received;
+    }
+    // This connection's QUIC packet counts end with it; the next connection
+    // starts at 0.
+    m_quicSent.endSource();
+    m_quicLost.endSource();
+}
+#endif
+
+#ifdef MOQ2TS_HAS_MOQXR
+template <typename Stats>
+void MoqxrPublisher::observeConnection(const std::shared_ptr<openmoq::publisher::Publisher>& publisher,
+                                       const Stats& live) const {
+    QMutexLocker locker(&m_mutex);
+    // A connection that ended during stats() has had its reading moved into
+    // the totals (endSource()); reading it again would count it as a new
+    // connection.
+    if (m_activePublisher != publisher) {
+        return;
+    }
+    if constexpr (kHasPathQuality<Stats>) {
+        if (live.path_quality) {
+            m_quicSent.observe(live.path_quality->sent_packets);
+            m_quicLost.observe(live.path_quality->lost_packets);
+            m_quicObserved = true;
+        }
+    }
+    // A reconnection counts once the relay accepts the namespace again, and
+    // only after a session it had accepted: the attempts of an outage are
+    // the session failures, and a PAT change starts a session without one.
+    if (live.namespace_accepted && m_acceptedConnection != m_connectionSerial) {
+        if (m_acceptedConnection != 0 && m_reconnectPending) {
+            m_reconnects.fetch_add(1, std::memory_order_relaxed);
+        }
+        m_acceptedConnection = m_connectionSerial;
+        m_reconnectPending = false;
+    }
+}
+#endif
+
+void MoqxrPublisher::markReconnectPending() {
+    QMutexLocker locker(&m_mutex);
+    m_reconnectPending = true;
+}
+
+void MoqxrPublisher::sample() const {
+#ifdef MOQ2TS_HAS_MOQXR
+    std::shared_ptr<openmoq::publisher::Publisher> publisher;
+    {
+        QMutexLocker locker(&m_mutex);
+        publisher = m_activePublisher;
+    }
+    if (publisher) {
+        observeConnection(publisher, publisher->stats());
+    }
+#endif
+}
+
+void MoqxrPublisher::fillPathMetrics(PathMetrics& out) const {
+    out.endpoint = [this] {
+        QMutexLocker locker(&m_mutex);
+        return m_endpoint.toStdString();
+    }();
+    for (std::size_t kind = 0; kind < out.failures.size(); ++kind) {
+        out.failures[kind] = m_failures[kind].load(std::memory_order_relaxed);
+    }
+    int64_t objects = 0;
+    int64_t bytes = 0;
+    if (sentSoFar(objects, bytes)) {
+        out.sentObjects = objects;
+        out.sentBytes = bytes;
+    }
+    const bool running = connected();
+    const bool reconnecting = m_reconnecting.load(std::memory_order_relaxed);
+#ifdef MOQ2TS_HAS_MOQXR
+    using Stats = openmoq::publisher::PublisherStats;
+    // The live Publisher and the totals of the ended connections are taken in
+    // one locked step, as in sentSoFar(): a connection that ends after it is
+    // in the live reading and not yet in the totals, one that ended before it
+    // only in the totals, so that none is counted twice or not at all.
+    std::shared_ptr<openmoq::publisher::Publisher> publisher;
+    std::map<std::string, TrackSentMetrics> tracks;
+    std::map<std::pair<std::string, std::string>, std::uint64_t> rejections;
+    std::uint64_t goawayEnded = 0;
+    {
+        QMutexLocker locker(&m_mutex);
+        publisher = m_activePublisher;
+        if constexpr (kHasTrackStats<Stats>) {
+            tracks = m_tracksEnded;
+            rejections = m_rejectionsEnded;
+            goawayEnded = m_goawayEnded;
+        }
+    }
+    std::optional<Stats> live;
+    if (publisher) {
+        live = publisher->stats();
+        observeConnection(publisher, *live);
+    }
+    out.namespaceAccepted = live && live->namespace_accepted;
+    if constexpr (kHasTrackStats<Stats>) {
+        out.hasTrackStats = true;
+        out.hasRelayAnswers = true;
+        out.goawayReceived = goawayEnded;
+        if (live) {
+            for (const auto& track : live->tracks) {
+                TrackSentMetrics& total = tracks[track.track_name];
+                total.track = track.track_name;
+                addTrack(total, track);
+            }
+            for (const auto& rejection : live->requests_rejected) {
+                rejections[{rejection.request, rejection.code}] += rejection.count;
+            }
+            out.goawayReceived += live->goaway_received;
+            out.subscriptionsActive = live->subscriptions_active;
+        } else if (running) {
+            out.subscriptionsActive = 0;
+        }
+        if constexpr (kHasTracksForwarding<Stats>) {
+            if (live) {
+                out.tracksForwarding = live->tracks_forwarding;
+            } else if (running) {
+                out.tracksForwarding = 0;
+            }
+        }
+        for (auto& [name, track] : tracks) {
+            out.tracks.push_back(std::move(track));
+        }
+        for (const auto& [key, count] : rejections) {
+            out.rejections.push_back({key.first, key.second, count});
+        }
+    }
+    if constexpr (kHasPathQuality<Stats>) {
+        QMutexLocker locker(&m_mutex);
+        if (live && live->path_quality) {
+            const auto& quality = *live->path_quality;
+            out.quic = QuicPathMetrics{
+                .connected = true,
+                .rttSeconds = static_cast<double>(quality.rtt_us) / 1e6,
+                .rttMinSeconds = static_cast<double>(quality.rtt_min_us) / 1e6,
+                .cwndBytes = quality.cwin_bytes,
+                .bytesInFlight = quality.bytes_in_flight,
+                .pacingRateBytesPerSecond = quality.pacing_rate_bytes_per_second,
+            };
+        } else if (m_quicObserved) {
+            // Between connections: the totals only.
+            out.quic = QuicPathMetrics{.connected = false};
+        }
+        if (out.quic) {
+            out.quic->packetsSentTotal = m_quicSent.total();
+            out.quic->packetsLostTotal = m_quicLost.total();
+        }
+    }
+    const bool active = static_cast<bool>(publisher);
+#else
+    const bool active = false;
+#endif
+    out.reconnects = m_reconnects.load(std::memory_order_relaxed);
+    // The state of the relay session (see sessionState()).
+    out.state = std::string(sessionState(SessionStateInputs{
+        .mockPublishing = m_mockPublishing.load(std::memory_order_relaxed),
+        .running = running,
+        .reconnecting = reconnecting,
+        .active = active,
+        .namespaceAccepted = out.namespaceAccepted,
+        .subscriptionsActive = out.subscriptionsActive,
+        .tracksForwarding = out.tracksForwarding,
+    }));
+}
+
+std::string MoqxrPublisher::sdkVersion() {
+#ifdef MOQ2TS_HAS_MOQXR
+    return std::string(openmoq::publisher::version_full());
+#else
+    return {};
+#endif
+}
+
+bool MoqxrPublisher::sdkReportsTrackStats() {
+#ifdef MOQ2TS_HAS_MOQXR
+    return kHasTrackStats<openmoq::publisher::PublisherStats>;
+#else
+    return false;
+#endif
+}
+
+bool MoqxrPublisher::sdkReportsPathQuality() {
+#ifdef MOQ2TS_HAS_MOQXR
+    return kHasPathQuality<openmoq::publisher::PublisherStats>;
 #else
     return false;
 #endif

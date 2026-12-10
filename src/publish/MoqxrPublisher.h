@@ -5,13 +5,18 @@
 #include <QObject>
 #include <QStringList>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <string>
+#include <vector>
 
+#include "../app/MetricsSnapshot.h"
 #include "../app/PublishConfig.h"
 #include "ReconnectPolicy.h"
 
@@ -172,6 +177,26 @@ public:
     bool namespaceAccepted() const;
     bool connected() const override;
 
+    // The figures of /metrics for this publisher's relay: sent counts,
+    // namespace state, reconnects and failures, the session state, and what
+    // the moqxr built against reports beyond that (per-track counts, QUIC
+    // path, subscriptions, relay refusals), summed over every connection of
+    // the run. Leaves index, pulled counts and the queue fields alone.
+    // Thread-safe.
+    void fillPathMetrics(PathMetrics& out) const;
+    // Reads the current connection once for what /metrics cannot read after
+    // the connection has ended: its QUIC packet counts, and whether the relay
+    // accepted the namespace after a reconnection. The CLI calls it every
+    // 200 ms while the endpoint is on, and each fillPathMetrics() reads too,
+    // so a connection loses at most its last 200 ms of packets. Thread-safe.
+    void sample() const;
+
+    // The version of the moqxr SDK built against, empty without one.
+    static std::string sdkVersion();
+    // Which /metrics figures the moqxr SDK built against can report.
+    static bool sdkReportsTrackStats();
+    static bool sdkReportsPathQuality();
+
     // Called at the start of each connection of a live publish to a relay,
     // with its index from 0 in that publish, before the catalog goes out. A
     // RedundantPublisher drops there what the path can no longer send in
@@ -250,8 +275,46 @@ private:
     // What the connections that ended sent, summed. Guarded by m_mutex.
     int64_t m_sentEndedObjects = 0;
     int64_t m_sentEndedBytes = 0;
+
+    // For /metrics. Written by the publish thread, except m_reconnects:
+    // sample() counts a reconnection once the relay accepts its namespace.
+    mutable std::atomic<std::uint64_t> m_reconnects{0};
+    std::array<std::atomic<std::uint64_t>, kSessionFailureKinds.size()> m_failures{};
+    std::atomic<bool> m_reconnecting{false};
+    std::atomic<bool> m_mockPublishing{false};
+    void countFailure(std::size_t kind) { m_failures[kind].fetch_add(1, std::memory_order_relaxed); }
+    // A reconnection starts: the next connection the relay accepts counts.
+    void markReconnectPending();
+    // What the moqxr Publishers of the connections that ended reported per
+    // track and of the relay's answers, summed. Guarded by m_mutex.
+    std::map<std::string, TrackSentMetrics> m_tracksEnded;
+    std::map<std::pair<std::string, std::string>, std::uint64_t> m_rejectionsEnded;
+    std::uint64_t m_goawayEnded = 0;
+    // The QUIC packet counts, which restart with each connection. Guarded
+    // by m_mutex; advanced by each sample(). m_quicObserved: a connection has
+    // reported them, so the totals are exported between connections too.
+    mutable ResettableCounter m_quicSent;
+    mutable ResettableCounter m_quicLost;
+    mutable bool m_quicObserved = false;
+    // Which connection is which, for m_reconnects. Guarded by m_mutex.
+    // m_connectionSerial numbers m_activePublisher, from 1;
+    // m_acceptedConnection is the last one seen with its namespace accepted
+    // (0: none yet); m_reconnectPending says that a reconnection started
+    // after it and no connection since has been seen accepted.
+    std::uint64_t m_connectionSerial = 0;
+    mutable std::uint64_t m_acceptedConnection = 0;
+    mutable bool m_reconnectPending = false;
+    // Adds the final statistics of a connection's moqxr Publisher to the
+    // above. Called with m_mutex held.
+    template <typename Stats>
+    void foldEndedSdkStats(const Stats& stats);
 #ifdef MOQ2TS_HAS_MOQXR
     std::shared_ptr<openmoq::publisher::Publisher> m_activePublisher;
+    // Records one reading (live) of publisher, if it is still the current
+    // connection: the QUIC packet counts and an accepted reconnection. Takes
+    // m_mutex.
+    template <typename Stats>
+    void observeConnection(const std::shared_ptr<openmoq::publisher::Publisher>& publisher, const Stats& live) const;
 #endif
 };
 

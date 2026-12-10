@@ -93,6 +93,13 @@ public:
     // dropped_objects=… dropped_bytes=…" for the line printed at exit.
     QString pathFinalFields(int path) const;
 
+    // The /metrics figures of path index: its MoqxrPublisher's (see
+    // MoqxrPublisher::fillPathMetrics), what it pulled, and its queue.
+    void fillPathMetrics(int path, PathMetrics& out) const;
+    // The MoqxrPublisher of path index, null for a test path. The paths
+    // exist once connect() has run.
+    MoqxrPublisher* pathPublisher(int path) const;
+
 signals:
     // A path's state carries its "path=N" label.
     void connectionStateChanged(bool connected, const QString& message);

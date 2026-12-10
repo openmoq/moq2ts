@@ -26,25 +26,34 @@ endif()
 #                 headless CLI (no Widgets, no display server required).
 set(QT_LIBS)
 set(CORE_QT_LIBS)
+# NETWORK_QT_LIBS -> Network, for the CLI's /metrics endpoint (MetricsServer).
+# Qt Network ships in qtbase with Qt Core, so no distro needs another package.
+set(NETWORK_QT_LIBS)
 if(NOT QT_DEFAULT_MAJOR_VERSION)
     set(QT_OPTIONAL_COMPONENTS)
     if(WIN32)
         list(APPEND QT_OPTIONAL_COMPONENTS Multimedia)
     endif()
 
-    find_package(Qt6 QUIET COMPONENTS Core Gui Widgets OPTIONAL_COMPONENTS ${QT_OPTIONAL_COMPONENTS})
+    find_package(Qt6 QUIET COMPONENTS Core Gui Widgets OPTIONAL_COMPONENTS ${QT_OPTIONAL_COMPONENTS} Network)
     if(Qt6_FOUND)
         list(APPEND QT_LIBS Qt6::Widgets)
         list(APPEND CORE_QT_LIBS Qt6::Core Qt6::Gui)
+        if(TARGET Qt6::Network)
+            list(APPEND NETWORK_QT_LIBS Qt6::Network)
+        endif()
         if(TARGET Qt6::Multimedia)
             list(APPEND QT_LIBS Qt6::Multimedia)
             add_compile_definitions(MOQ2TS_HAVE_QT_MULTIMEDIA)
         endif()
     else()
-        find_package(Qt5 QUIET COMPONENTS Core Gui Widgets OPTIONAL_COMPONENTS ${QT_OPTIONAL_COMPONENTS})
+        find_package(Qt5 QUIET COMPONENTS Core Gui Widgets OPTIONAL_COMPONENTS ${QT_OPTIONAL_COMPONENTS} Network)
         if(Qt5_FOUND)
             list(APPEND QT_LIBS Qt5::Widgets)
             list(APPEND CORE_QT_LIBS Qt5::Core Qt5::Gui)
+            if(TARGET Qt5::Network)
+                list(APPEND NETWORK_QT_LIBS Qt5::Network)
+            endif()
             if(TARGET Qt5::Multimedia)
                 list(APPEND QT_LIBS Qt5::Multimedia)
                 add_compile_definitions(MOQ2TS_HAVE_QT_MULTIMEDIA)
@@ -184,6 +193,8 @@ endif()
 # GUI executable and the headless CLI link. It uses Qt types but only Core + Gui at
 # runtime (QImage lives in QtGui), so it never pulls in Widgets or a display server.
 set(CORE_SOURCES
+    src/app/MetricsSnapshot.cpp
+    src/app/PublisherMetrics.cpp
     src/media/LivePipeline.cpp
     src/media/LibavCaptureSource.cpp
     src/media/V4l2Capabilities.cpp
@@ -208,6 +219,9 @@ if(APPLE)
 endif()
 
 set(CORE_HEADERS
+    src/app/MetricsSnapshot.h
+    src/app/PrometheusWriter.h
+    src/app/PublisherMetrics.h
     src/app/PublishConfig.h
     src/media/LivePipeline.h
     src/media/LibavCaptureSource.h
@@ -446,6 +460,15 @@ set_target_properties(moq2ts-cli PROPERTIES
 target_include_directories(moq2ts-cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(moq2ts-cli PRIVATE moq2ts-core ${CORE_QT_LIBS})
 target_compile_definitions(moq2ts-cli PRIVATE MOQ2TS_VERSION="${PROJECT_VERSION}")
+# --metrics-port: the /metrics and /info endpoint (docs/METRICS.md).
+if(NETWORK_QT_LIBS)
+    target_sources(moq2ts-cli PRIVATE src/app/MetricsServer.cpp src/app/MetricsServer.h)
+    target_link_libraries(moq2ts-cli PRIVATE ${NETWORK_QT_LIBS})
+    target_compile_definitions(moq2ts-cli PRIVATE MOQ2TS_HAS_METRICS_SERVER)
+    message(STATUS "Metrics endpoint (--metrics-port) enabled")
+else()
+    message(STATUS "Qt Network not found: --metrics-port will be rejected")
+endif()
 
 install(TARGETS moq2ts-cli
     RUNTIME DESTINATION bin
@@ -577,6 +600,37 @@ if(UNIX AND NOT APPLE)
              --endpoint mock://local --namespace a --video none.ts)
     set_tests_properties(moq2ts-cli-close-delay PROPERTIES
         PASS_REGULAR_EXPRESSION "--close-delay must be")
+
+    # The /metrics text, the moqx name encoding, and the HTTP endpoint.
+    add_executable(moq2ts-metrics-snapshot-tests tests/metrics_snapshot_test.cpp)
+    target_include_directories(moq2ts-metrics-snapshot-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-metrics-snapshot-tests PRIVATE moq2ts-core)
+    target_compile_definitions(moq2ts-metrics-snapshot-tests PRIVATE
+        MOQ2TS_METRICS_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/tests/metrics_snapshot_golden.prom")
+    add_test(NAME moq2ts-metrics-snapshot-tests COMMAND moq2ts-metrics-snapshot-tests)
+
+    add_executable(moq2ts-metrics-label-encoding-tests tests/metrics_label_encoding_test.cpp src/app/MetricsSnapshot.cpp)
+    target_include_directories(moq2ts-metrics-label-encoding-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME moq2ts-metrics-label-encoding-tests COMMAND moq2ts-metrics-label-encoding-tests)
+
+    if(NETWORK_QT_LIBS)
+        add_executable(moq2ts-metrics-server-tests tests/metrics_server_test.cpp
+                       src/app/MetricsServer.cpp src/app/MetricsServer.h)
+        set_target_properties(moq2ts-metrics-server-tests PROPERTIES AUTOMOC TRUE)
+        target_include_directories(moq2ts-metrics-server-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(moq2ts-metrics-server-tests PRIVATE moq2ts-core ${NETWORK_QT_LIBS})
+        add_test(NAME moq2ts-metrics-server-tests COMMAND moq2ts-metrics-server-tests)
+        set_tests_properties(moq2ts-metrics-server-tests PROPERTIES TIMEOUT 60)
+
+        # A port that cannot be opened ends the CLI at start-up.
+        add_test(NAME moq2ts-cli-metrics-port-range COMMAND moq2ts-cli --metrics-port 70000
+                 --endpoint mock://local --namespace a --video none.ts)
+        set_tests_properties(moq2ts-cli-metrics-port-range PROPERTIES
+            PASS_REGULAR_EXPRESSION "--metrics-port must be")
+        add_test(NAME moq2ts-metrics-endpoint-guards
+                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/metrics-endpoint-guards.sh $<TARGET_FILE:moq2ts-cli>)
+        set_tests_properties(moq2ts-metrics-endpoint-guards PROPERTIES TIMEOUT 120)
+    endif()
 
     add_executable(moq2ts-reconnect-policy-tests tests/reconnect_policy_test.cpp)
     target_include_directories(moq2ts-reconnect-policy-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
