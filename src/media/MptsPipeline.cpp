@@ -3,6 +3,7 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QFile>
+#include <QSet>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -663,14 +664,26 @@ void MptsPipeline::run() {
             sideTracks.append(program->timelineTrack);
         }
     }
+    // The media tracks, for mediaTotals(): every program's, opened or not.
+    QSet<QString> mediaTracks;
+    for (const std::unique_ptr<Program>& program : programs) {
+        mediaTracks.insert(program->track);
+    }
     // The first pull starts every track at the live edge, then says so.
-    auto nextObject = [this, shared, first = true]() mutable {
+    auto nextObject = [this, shared, mediaTracks = std::move(mediaTracks), first = true, mediaObjects = qint64{0},
+                       mediaBytes = qint64{0}]() mutable {
         if (std::exchange(first, false)) {
             shared->startAtLiveEdge();
             emit status(QStringLiteral("First pull: every program starts at its next random access point."));
             emit atLiveEdge();
         }
-        return shared->pop();
+        std::optional<PublishedObject> next = shared->pop();
+        if (next.has_value() && !next->endsTrack && mediaTracks.contains(next->trackName)) {
+            ++mediaObjects;
+            mediaBytes += static_cast<qint64>(next->payload.size());
+            emit mediaTotals(mediaObjects, mediaBytes);
+        }
+        return next;
     };
     if (!m_publisher->publishLiveObjects(m_relay, programs.front()->track, sideTracks, catalog, std::move(nextObject),
                                          m_running)) {

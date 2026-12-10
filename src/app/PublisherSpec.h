@@ -33,6 +33,12 @@ struct PublisherSpec {
     int segmentBytes = 64 * 1024;
     // MptsConfig::strictStart.
     bool strictStart = false;
+    // "metrics": the /metrics endpoint, as --metrics-address and
+    // --metrics-port. port 0 (the default): none.
+    struct Metrics {
+        QString address = QStringLiteral("127.0.0.1");
+        int port = 0;
+    } metrics;
 };
 
 // Reads a publisher configuration:
@@ -43,7 +49,8 @@ struct PublisherSpec {
 //     "programs": [ { "number": 101, "mux_rate_bps": 6000000, "si": ["sdt", "eit-pf", "tdt-tot"] },
 //                   { "number": 102 } ],
 //     "segment_bytes": 65536,
-//     "timeline": true, "accessible_window_ms": 300000, "strict_start": false
+//     "timeline": true, "accessible_window_ms": 300000, "strict_start": false,
+//     "metrics": { "address": "127.0.0.1", "port": 9464 }
 //   }
 // "endpoint" is one endpoint, or a list of them: the same Objects then go to
 // each relay (PublishConfig::moqEndpoints). "ingest" holds exactly one of

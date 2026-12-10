@@ -304,6 +304,10 @@ struct Run {
     QStringList log;
     QByteArray catalog;
     std::vector<ReadyObject> sent;   // what the publisher sent, in order
+    // The last MptsPipeline::mediaTotals, and how often it came.
+    qint64 mediaObjects = 0;
+    qint64 mediaBytes = 0;
+    int mediaTotalsSignals = 0;
 };
 
 // Publishes source to a TestPublisher with these programs. A FIFO source is
@@ -363,6 +367,12 @@ Run publish(const QString& source, const QList<MptsProgramConfig>& programs, con
     QObject::connect(&pipeline, &MptsPipeline::status, &pipeline, [&](const QString& message) {
         std::lock_guard<std::mutex> lock(errorMutex);
         run.statuses.append(message);
+    }, Qt::DirectConnection);
+    QObject::connect(&pipeline, &MptsPipeline::mediaTotals, &pipeline, [&](qint64 objects, qint64 bytes) {
+        std::lock_guard<std::mutex> lock(errorMutex);
+        run.mediaObjects = objects;
+        run.mediaBytes = bytes;
+        ++run.mediaTotalsSignals;
     }, Qt::DirectConnection);
     // onError hears why a program ended too.
     QObject::connect(&pipeline, &MptsPipeline::programEnded, &pipeline, [&](int number, const QString& reason) {
@@ -598,6 +608,23 @@ int main() {
                      "two programs: program 102 declares a worked-out mux rate");
         ok &= expect(second.value(QStringLiteral("mpeg2tsProgramNumber")).toInt() == 102,
                      "two programs: program 102 is named");
+        // mediaTotals (moq_publisher_media_objects_total in mpts mode) counts
+        // the media Objects of both programs the publisher got, and their
+        // bytes: not the catalogs, the timeline records, or the track ends.
+        qint64 mediaObjects = 0;
+        qint64 mediaBytes = 0;
+        for (const ReadyObject& ready : run.sent) {
+            const QString& track = ready.object.trackName;
+            if (!ready.object.endsTrack && (track == QStringLiteral("program-101") || track == QStringLiteral("program-102"))) {
+                ++mediaObjects;
+                mediaBytes += ready.object.payload.size();
+            }
+        }
+        ok &= expect(mediaObjects > 0 && run.mediaObjects == mediaObjects && run.mediaBytes == mediaBytes,
+                     "two programs: mediaTotals " + std::to_string(run.mediaObjects) + " objects " +
+                         std::to_string(run.mediaBytes) + " bytes, the publisher got " + std::to_string(mediaObjects) +
+                         " objects " + std::to_string(mediaBytes) + " bytes");
+        ok &= expect(run.mediaTotalsSignals == mediaObjects, "two programs: one mediaTotals per media Object");
     }
 
     // The timeline settings reach the multi-program path. Without the
