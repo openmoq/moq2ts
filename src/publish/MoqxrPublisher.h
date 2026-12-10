@@ -315,6 +315,12 @@ private:
     // m_mutex.
     template <typename Stats>
     void observeConnection(const std::shared_ptr<openmoq::publisher::Publisher>& publisher, const Stats& live) const;
+    // The part of fillPathMetrics() that moqxr reports: a template on its
+    // PublisherStats, so that the if constexpr branches for the figures an
+    // older SDK lacks are discarded, not compiled. Returns whether a moqxr
+    // Publisher holds a session.
+    template <typename Stats>
+    bool fillSdkPathMetrics(PathMetrics& out, bool running) const;
 #endif
 };
 

@@ -803,24 +803,9 @@ void MoqxrPublisher::sample() const {
 #endif
 }
 
-void MoqxrPublisher::fillPathMetrics(PathMetrics& out) const {
-    out.endpoint = [this] {
-        QMutexLocker locker(&m_mutex);
-        return m_endpoint.toStdString();
-    }();
-    for (std::size_t kind = 0; kind < out.failures.size(); ++kind) {
-        out.failures[kind] = m_failures[kind].load(std::memory_order_relaxed);
-    }
-    int64_t objects = 0;
-    int64_t bytes = 0;
-    if (sentSoFar(objects, bytes)) {
-        out.sentObjects = objects;
-        out.sentBytes = bytes;
-    }
-    const bool running = connected();
-    const bool reconnecting = m_reconnecting.load(std::memory_order_relaxed);
 #ifdef MOQ2TS_HAS_MOQXR
-    using Stats = openmoq::publisher::PublisherStats;
+template <typename Stats>
+bool MoqxrPublisher::fillSdkPathMetrics(PathMetrics& out, bool running) const {
     // The live Publisher and the totals of the ended connections are taken in
     // one locked step, as in sentSoFar(): a connection that ends after it is
     // in the live reading and not yet in the totals, one that ended before it
@@ -897,7 +882,28 @@ void MoqxrPublisher::fillPathMetrics(PathMetrics& out) const {
             out.quic->packetsLostTotal = m_quicLost.total();
         }
     }
-    const bool active = static_cast<bool>(publisher);
+    return static_cast<bool>(publisher);
+}
+#endif
+
+void MoqxrPublisher::fillPathMetrics(PathMetrics& out) const {
+    out.endpoint = [this] {
+        QMutexLocker locker(&m_mutex);
+        return m_endpoint.toStdString();
+    }();
+    for (std::size_t kind = 0; kind < out.failures.size(); ++kind) {
+        out.failures[kind] = m_failures[kind].load(std::memory_order_relaxed);
+    }
+    int64_t objects = 0;
+    int64_t bytes = 0;
+    if (sentSoFar(objects, bytes)) {
+        out.sentObjects = objects;
+        out.sentBytes = bytes;
+    }
+    const bool running = connected();
+    const bool reconnecting = m_reconnecting.load(std::memory_order_relaxed);
+#ifdef MOQ2TS_HAS_MOQXR
+    const bool active = fillSdkPathMetrics<openmoq::publisher::PublisherStats>(out, running);
 #else
     const bool active = false;
 #endif
