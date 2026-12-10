@@ -5,10 +5,12 @@
 // accepts a seekable .ts file or a live stream (FIFO / /dev/stdin) as its source
 // and publishes draft-gregoire-moq-msfts objects to a MOQ relay.
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <memory>
+#include <set>
 #include <thread>
 
 #include <QCommandLineOption>
@@ -51,17 +53,58 @@ void handleSignal(int) {
     g_interrupted.store(true, std::memory_order_release);
 }
 
+// SIGHUP with --endpoints-file: reread the file. Polled as g_interrupted is.
+std::atomic<bool> g_reload{false};
+
+void handleReload(int) {
+    g_reload.store(true, std::memory_order_release);
+}
+
 void logLine(std::FILE* stream, const char* tag, const QString& message) {
     std::fprintf(stream, "[%s] %s\n", tag, message.toLocal8Bit().constData());
     std::fflush(stream);
 }
 
-// Several relays: the composite output, with its errors and connection states
-// logged as those of a MoqxrPublisher are. Null for one relay, which keeps the
-// MoqxrPublisher alone.
+// The relays of an --endpoints-file: one URL per line; blank lines and lines
+// that start with '#' are skipped. Empty, with error set, when the file cannot
+// be read, lists no relay, or lists one twice.
+QStringList readEndpointsFile(const QString& path, QString* error) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        *error = QStringLiteral("Cannot read the endpoints file %1.").arg(path);
+        return {};
+    }
+    QStringList endpoints;
+    for (const QByteArray& raw : file.readAll().split('\n')) {
+        const QString line = QString::fromUtf8(raw).trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
+            continue;
+        }
+        // A line that is not a relay URL makes the whole file unusable.
+        static const char* const kSchemes[] = {"moqt://", "https://", "http://", "mock://"};
+        if (std::none_of(std::begin(kSchemes), std::end(kSchemes),
+                         [&line](const char* scheme) { return line.startsWith(QLatin1String(scheme)); })) {
+            *error = QStringLiteral("The endpoints file %1 has a line that is not a relay URL: %2").arg(path, line);
+            return {};
+        }
+        if (endpoints.contains(line)) {
+            *error = QStringLiteral("The endpoints file %1 names %2 twice.").arg(path, line);
+            return {};
+        }
+        endpoints << line;
+    }
+    if (endpoints.isEmpty()) {
+        *error = QStringLiteral("The endpoints file %1 names no relay.").arg(path);
+    }
+    return endpoints;
+}
+
+// Several relays, or an --endpoints-file (reloadable): the composite output,
+// with its errors and connection states logged as those of a MoqxrPublisher
+// are. Null for one --endpoint, which keeps the MoqxrPublisher alone.
 std::unique_ptr<moq2ts::RedundantPublisher> makeRedundantPublisher(QCoreApplication& app, const moq2ts::PublishConfig& cfg,
-                                                                  std::atomic<bool>& failed) {
-    if (!moq2ts::RedundantPublisher::needed(cfg)) {
+                                                                  std::atomic<bool>& failed, bool reloadable = false) {
+    if (!moq2ts::RedundantPublisher::needed(cfg) && !reloadable) {
         return nullptr;
     }
     // One set of credentials serves every relay, so the token goes to all of them.
@@ -70,6 +113,7 @@ std::unique_ptr<moq2ts::RedundantPublisher> makeRedundantPublisher(QCoreApplicat
                                     .arg(cfg.moqEndpoints.size()));
     }
     auto redundant = std::make_unique<moq2ts::RedundantPublisher>();
+    redundant->setReloadable(reloadable);
     QObject::connect(redundant.get(), &moq2ts::RedundantPublisher::publishError, &app, [&failed](const QString& m) {
         failed.store(true, std::memory_order_release);
         logLine(stderr, "error", m);
@@ -82,31 +126,29 @@ std::unique_ptr<moq2ts::RedundantPublisher> makeRedundantPublisher(QCoreApplicat
 // Prints "[ready] namespace accepted" on stdout, once per relay, when the relay
 // accepts the namespace, so that a supervisor can tell that publishing has
 // started. A relay that accepts again after a reconnection is not reported
-// again. Called from the poll timer; one relay is path 0 of a single
-// MoqxrPublisher.
+// again; a path added at run time is reported once it is accepted. Called from
+// the poll timer; one relay is a single MoqxrPublisher.
 class ReadyReporter {
 public:
     ReadyReporter(const moq2ts::MoqxrPublisher& publisher, const moq2ts::RedundantPublisher* redundant)
         : m_publisher(publisher),
-          m_redundant(redundant),
-          m_reported(redundant != nullptr ? static_cast<std::size_t>(redundant->pathCount()) : 1, false) {}
+          m_redundant(redundant) {}
 
     void poll() {
-        for (std::size_t path = 0; path < m_reported.size(); ++path) {
-            if (m_reported[path]) {
-                continue;
-            }
-            const bool accepted = m_redundant != nullptr ? m_redundant->pathNamespaceAccepted(static_cast<int>(path))
-                                                         : m_publisher.namespaceAccepted();
-            if (!accepted) {
-                continue;
-            }
-            m_reported[path] = true;
-            if (m_redundant != nullptr) {
-                std::fprintf(stdout, "[ready] path=%zu namespace accepted\n", path);
-            } else {
+        if (m_redundant == nullptr) {
+            if (!m_single && m_publisher.namespaceAccepted()) {
+                m_single = true;
                 std::fprintf(stdout, "[ready] namespace accepted\n");
+                std::fflush(stdout);
             }
+            return;
+        }
+        for (const int path : m_redundant->pathIds()) {
+            if (m_reported.count(path) != 0 || !m_redundant->pathNamespaceAccepted(path)) {
+                continue;
+            }
+            m_reported.insert(path);
+            std::fprintf(stdout, "[ready] path=%d namespace accepted\n", path);
             std::fflush(stdout);
         }
     }
@@ -114,12 +156,14 @@ public:
 private:
     const moq2ts::MoqxrPublisher& m_publisher;
     const moq2ts::RedundantPublisher* m_redundant;
-    std::vector<bool> m_reported;
+    bool m_single = false;
+    std::set<int> m_reported;
 };
 
-// One line per relay path, tagged [stats] or [final].
+// One line per relay path, tagged [stats] or [final]; the [final] lines
+// include the paths removed at run time.
 void printPathLines(const char* tag, moq2ts::RedundantPublisher& redundant, bool final) {
-    for (int path = 0; path < redundant.pathCount(); ++path) {
+    for (const int path : redundant.pathIds(final)) {
         const QString fields = final ? redundant.pathFinalFields(path) : redundant.pathStatsFields(path);
         std::fprintf(stdout, "[%s] %s\n", tag, qUtf8Printable(fields));
     }
@@ -381,6 +425,11 @@ int main(int argc, char** argv) {
     addValue(QStringLiteral("endpoint"), QStringLiteral("MOQ relay endpoint (mock://... for mock builds). Give it "
                                                         "twice to publish the same Objects to two relays."),
              QStringLiteral("url"), QStringLiteral("mock://local"));
+    addValue(QStringLiteral("endpoints-file"),
+             QStringLiteral("File of MOQ relay endpoints, one per line ('#' starts a comment), in place of "
+                            "--endpoint. SIGHUP rereads it: a relay added gets a new session, a relay removed "
+                            "loses its own, and the other sessions go on."),
+             QStringLiteral("path"));
     addValue(QStringLiteral("namespace"), QStringLiteral("MOQ track namespace."),
              QStringLiteral("ns"), QStringLiteral("live/ch1"));
     // Source (one of).
@@ -505,10 +554,25 @@ int main(int argc, char** argv) {
     }
 
     moq2ts::PublishConfig cfg;
-    const QStringList endpoints = parser.values(QStringLiteral("endpoint"));
+    QStringList endpoints = parser.values(QStringLiteral("endpoint"));
+    // With --endpoints-file, the file names the relays, and SIGHUP rereads it.
+    const QString endpointsFile = parser.value(QStringLiteral("endpoints-file"));
+    if (!endpointsFile.isEmpty()) {
+        if (parser.isSet(QStringLiteral("endpoint"))) {
+            logLine(stderr, "error", QStringLiteral("--endpoint and --endpoints-file cannot be combined."));
+            return 2;
+        }
+        QString error;
+        endpoints = readEndpointsFile(endpointsFile, &error);
+        if (endpoints.isEmpty()) {
+            logLine(stderr, "error", error);
+            return 2;
+        }
+    }
     cfg.moqEndpoint = endpoints.value(0);
-    // Several relays get the same Objects (RedundantPublisher).
-    if (endpoints.size() > 1) {
+    // Several relays get the same Objects (RedundantPublisher), as do those
+    // of a file, however many.
+    if (endpoints.size() > 1 || !endpointsFile.isEmpty()) {
         cfg.moqEndpoints = endpoints;
     }
     cfg.namespaceName = parser.value(QStringLiteral("namespace"));
@@ -767,7 +831,8 @@ int main(int argc, char** argv) {
     std::atomic<bool> failed{false};
     moq2ts::MoqxrPublisher publisher;
     // Declared before the pipeline, so that it outlives it.
-    const std::unique_ptr<moq2ts::RedundantPublisher> redundant = makeRedundantPublisher(app, cfg, failed);
+    const std::unique_ptr<moq2ts::RedundantPublisher> redundant =
+        makeRedundantPublisher(app, cfg, failed, !endpointsFile.isEmpty());
     moq2ts::IMoqOutput* output = redundant ? static_cast<moq2ts::IMoqOutput*>(redundant.get()) : &publisher;
     if (parser.isSet(QStringLiteral("log-groups"))) {
         const auto logGroup = [](const QString& track, qulonglong group) {
@@ -886,6 +951,17 @@ int main(int argc, char** argv) {
     QTimer poll;
     poll.setInterval(200);
     QObject::connect(&poll, &QTimer::timeout, &app, [&]() {
+        // A SIGHUP rereads the endpoints file; a file that cannot be used
+        // changes nothing.
+        if (redundant && !endpointsFile.isEmpty() && g_reload.exchange(false, std::memory_order_acq_rel)) {
+            QString error;
+            const QStringList reloaded = readEndpointsFile(endpointsFile, &error);
+            if (reloaded.isEmpty()) {
+                logLine(stderr, "error", error + QStringLiteral(" The relays stay as they are."));
+            } else {
+                logLine(stderr, "conn", redundant->applyEndpoints(reloaded));
+            }
+        }
         ready.poll();
         if (g_interrupted.load(std::memory_order_acquire)) {
             logLine(stderr, "status", QStringLiteral("Interrupted; stopping."));
@@ -901,6 +977,10 @@ int main(int argc, char** argv) {
 
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);
+    // Without a file, SIGHUP keeps its default action (the process ends).
+    if (!endpointsFile.isEmpty()) {
+        std::signal(SIGHUP, handleReload);
+    }
 
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&]() {
         output->stop();
