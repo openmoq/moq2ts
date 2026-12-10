@@ -20,10 +20,11 @@ RedundantPublisher::~RedundantPublisher() {
     stop();
 }
 
-std::unique_ptr<RedundantPublisher::Path> RedundantPublisher::makePath(int index, const QString& endpoint) {
-    auto path = std::make_unique<Path>(m_queueBytes);
+RedundantPublisher::PathPtr RedundantPublisher::makePath(int id, const QString& endpoint) {
+    auto path = std::make_shared<Path>(m_queueBytes);
+    path->id = id;
     path->endpoint = endpoint;
-    path->output = m_factory(index);
+    path->output = std::shared_ptr<IMoqOutput>(m_factory(id));
     path->moqxr = dynamic_cast<MoqxrPublisher*>(path->output.get());
     if (path->moqxr != nullptr) {
         Path* raw = path.get();
@@ -48,13 +49,13 @@ std::unique_ptr<RedundantPublisher::Path> RedundantPublisher::makePath(int index
                          Qt::DirectConnection);
         // One path that fails does not fail the publish: its error is logged.
         QObject::connect(path->moqxr, &MoqxrPublisher::publishError, this,
-                         [index](const QString& message) {
-                             qWarning("path=%d: %s", index, qUtf8Printable(message));
+                         [id](const QString& message) {
+                             qWarning("path=%d: %s", id, qUtf8Printable(message));
                          },
                          Qt::DirectConnection);
         QObject::connect(path->moqxr, &MoqxrPublisher::connectionStateChanged, this,
-                         [this, index](bool connected, const QString& message) {
-                             emit connectionStateChanged(connected, QStringLiteral("path=%1: %2").arg(index).arg(message));
+                         [this, id](bool connected, const QString& message) {
+                             emit connectionStateChanged(connected, QStringLiteral("path=%1: %2").arg(id).arg(message));
                          },
                          Qt::DirectConnection);
         // A new connection after a lost one goes on at the next Group, from
@@ -69,50 +70,231 @@ std::unique_ptr<RedundantPublisher::Path> RedundantPublisher::makePath(int index
     return path;
 }
 
-PublishConfig RedundantPublisher::pathConfig(const PublishConfig& cfg, int index) const {
+PublishConfig RedundantPublisher::pathConfig(const PublishConfig& cfg, const QString& endpoint) {
     PublishConfig path = cfg;
-    path.moqEndpoint = m_paths.at(static_cast<std::size_t>(index))->endpoint;
+    path.moqEndpoint = endpoint;
     path.moqEndpoints.clear();
     return path;
 }
 
 bool RedundantPublisher::connect(const PublishConfig& cfg) {
-    if (m_paths.empty()) {
-        for (int index = 0; index < cfg.moqEndpoints.size(); ++index) {
-            m_paths.push_back(makePath(index, cfg.moqEndpoints.at(index)));
+    std::vector<PathPtr> paths;
+    std::vector<std::shared_ptr<IMoqOutput>> outputs;
+    {
+        std::lock_guard lock(m_pathsMutex);
+        if (m_paths.empty() && m_retiring.empty() && m_retired.empty()) {
+            for (const QString& endpoint : cfg.moqEndpoints) {
+                m_paths.push_back(makePath(m_nextId++, endpoint));
+            }
+            m_endpoints = cfg.moqEndpoints;
+            m_wanted = cfg.moqEndpoints;
+        } else if (!m_reloadable && cfg.moqEndpoints != m_endpoints) {
+            // The paths and their queues belong to the first call's relays.
+            emit publishError(QStringLiteral("The relays of a publisher cannot change: it was made for %1.")
+                                  .arg(m_endpoints.join(QStringLiteral(", "))));
+            return false;
         }
-        m_endpoints = cfg.moqEndpoints;
-    } else if (cfg.moqEndpoints != m_endpoints) {
-        // The paths and their queues belong to the first call's relays.
-        emit publishError(QStringLiteral("The relays of a publisher cannot change: it was made for %1.")
-                              .arg(m_endpoints.join(QStringLiteral(", "))));
-        return false;
+        paths = m_paths;
+        for (const PathPtr& path : paths) {
+            outputs.push_back(path->output);
+        }
     }
-    if (m_paths.size() < 2) {
+    // A reloadable publisher may have no path for a moment (every relay
+    // waits for its old session to end); reapLocked() adds them.
+    if (!m_reloadable && paths.size() < 2) {
         emit publishError(QStringLiteral("Publishing to several relays needs two endpoints or more."));
         return false;
     }
     // connect() only checks the settings, so a path that refuses them is an
     // error of the whole publish.
-    for (int index = 0; index < pathCount(); ++index) {
-        Path& path = *m_paths[static_cast<std::size_t>(index)];
-        if (!path.output->connect(pathConfig(cfg, index))) {
-            emit publishError(QStringLiteral("path=%1: cannot open the publish session to %2.").arg(index).arg(path.endpoint));
-            for (const auto& other : m_paths) {
-                other->output->stop();
+    for (std::size_t n = 0; n < paths.size(); ++n) {
+        if (!outputs[n]->connect(pathConfig(cfg, paths[n]->endpoint))) {
+            emit publishError(QStringLiteral("path=%1: cannot open the publish session to %2.").arg(paths[n]->id).arg(paths[n]->endpoint));
+            for (const auto& other : outputs) {
+                other->stop();
             }
             return false;
         }
     }
     m_connected.store(true, std::memory_order_release);
     QStringList endpoints;
-    for (const auto& path : m_paths) {
+    for (const PathPtr& path : paths) {
         endpoints << path->endpoint;
     }
     emit connectionStateChanged(true, QStringLiteral("Publishing the same Objects to %1 relays: %2")
-                                          .arg(pathCount())
+                                          .arg(paths.size())
                                           .arg(endpoints.join(QStringLiteral(", "))));
     return true;
+}
+
+void RedundantPublisher::addPathLocked(const QString& endpoint) {
+    PathPtr path = makePath(m_nextId++, endpoint);
+    m_paths.push_back(path);
+    emit connectionStateChanged(true, QStringLiteral("path=%1: added for %2").arg(path->id).arg(endpoint));
+    if (m_session.active) {
+        // It joins a publish under way: it starts at the next Group.
+        path->queue.reopen();
+        path->queue.startAfter(m_session.lastGroup);
+        startPathLocked(path);
+    }
+}
+
+void RedundantPublisher::startPathLocked(const PathPtr& path) {
+    const PublishConfig pathCfg = pathConfig(m_session.cfg, path->endpoint);
+    path->ok.store(false, std::memory_order_release);
+    path->done.store(false, std::memory_order_release);
+    // A path that the end of an earlier session stopped (a PAT change starts
+    // a new one), or a new one, connects.
+    if (!path->output->connected() && !path->output->connect(pathCfg)) {
+        qWarning("path=%d: cannot open the publish session to %s.", path->id, qUtf8Printable(path->endpoint));
+        path->queue.close(true);
+        path->done.store(true, std::memory_order_release);
+        return;
+    }
+    std::atomic<bool>* running = m_session.running;
+    path->thread = std::thread([this, path, pathCfg, running, media = m_session.mediaTrackName,
+                                side = m_session.sideTrackNames, catalog = m_session.catalog]() {
+        PathQueue* queue = &path->queue;
+        auto next = [this, queue, running]() -> std::optional<PublishedObject> {
+            if (!running->load(std::memory_order_acquire) || !m_connected.load(std::memory_order_acquire)) {
+                return std::nullopt;
+            }
+            if (std::optional<PublishedObject> object = queue->pop(kPopWait)) {
+                return object;
+            }
+            if (queue->drained()) {
+                return std::nullopt;
+            }
+            PublishedObject nothingYet;
+            nothingYet.idle = true;
+            return nothingYet;
+        };
+        const bool ok = path->output->publishLiveObjects(pathCfg, media, side, catalog, std::move(next), *running);
+        path->ok.store(ok, std::memory_order_release);
+        // Nobody takes from the queue of a path that has ended.
+        path->queue.close(true);
+        if (!ok) {
+            qWarning("path=%d: the publish to %s failed; the other relays carry on.", path->id,
+                     qUtf8Printable(path->endpoint));
+        }
+        path->done.store(true, std::memory_order_release);
+    });
+}
+
+void RedundantPublisher::reapLocked() {
+    for (auto it = m_retiring.begin(); it != m_retiring.end();) {
+        Path& path = **it;
+        if (!path.done.load(std::memory_order_acquire)) {
+            ++it;
+            continue;
+        }
+        // done is the thread's last step, so the join does not wait.
+        if (path.thread.joinable()) {
+            path.thread.join();
+        }
+        // Only the totals of a removed path are read from now on.
+        path.moqxr = nullptr;
+        path.output.reset();
+        m_retired.push_back(*it);
+        it = m_retiring.erase(it);
+    }
+    for (auto it = m_deferred.begin(); it != m_deferred.end();) {
+        const QString endpoint = *it;
+        const bool oldLeft = std::any_of(m_retiring.begin(), m_retiring.end(),
+                                         [&](const PathPtr& path) { return path->endpoint == endpoint; });
+        if (oldLeft) {
+            ++it;
+            continue;
+        }
+        it = m_deferred.erase(it);
+        const bool hasPath = std::any_of(m_paths.begin(), m_paths.end(),
+                                         [&](const PathPtr& path) { return path->endpoint == endpoint; });
+        if (m_wanted.contains(endpoint) && !hasPath) {
+            addPathLocked(endpoint);
+        }
+    }
+}
+
+QString RedundantPublisher::applyEndpoints(const QStringList& requested) {
+    if (!m_reloadable) {
+        return QStringLiteral("The relays of this publisher cannot change.");
+    }
+    QStringList endpoints = requested;
+    endpoints.removeDuplicates();
+    if (endpoints.isEmpty() || endpoints.contains(QString())) {
+        return QStringLiteral("The endpoint list is empty; the relays stay as they are.");
+    }
+    std::vector<std::shared_ptr<IMoqOutput>> toStop;
+    QStringList added;
+    QStringList removed;
+    QStringList waiting;
+    QStringList restarted;
+    {
+        std::lock_guard lock(m_pathsMutex);
+        m_wanted = endpoints;
+        for (auto it = m_paths.begin(); it != m_paths.end();) {
+            if (endpoints.contains((*it)->endpoint)) {
+                ++it;
+                continue;
+            }
+            PathPtr path = *it;
+            it = m_paths.erase(it);
+            // It ends at once: what it has queued is dropped.
+            path->queue.close(true);
+            if (!path->thread.joinable()) {
+                path->done.store(true, std::memory_order_release);
+            }
+            m_retiring.push_back(path);
+            toStop.push_back(path->output);
+            removed << QStringLiteral("path=%1 (%2)").arg(path->id).arg(path->endpoint);
+        }
+    }
+    // Outside the lock: a stop closes the path's connection.
+    for (const auto& output : toStop) {
+        output->stop();
+    }
+    {
+        std::lock_guard lock(m_pathsMutex);
+        reapLocked();
+        for (const QString& endpoint : endpoints) {
+            const auto has = [&](const std::vector<PathPtr>& list) {
+                return std::any_of(list.begin(), list.end(), [&](const PathPtr& p) { return p->endpoint == endpoint; });
+            };
+            const auto listed = std::find_if(m_paths.begin(), m_paths.end(),
+                                             [&](const PathPtr& p) { return p->endpoint == endpoint; });
+            if (listed != m_paths.end()) {
+                // A path whose publish failed during this call starts again,
+                // at the next Group. A healthy path is untouched.
+                Path& path = **listed;
+                if (m_session.active && path.done.load(std::memory_order_acquire) &&
+                    !path.ok.load(std::memory_order_acquire)) {
+                    if (path.thread.joinable()) {
+                        path.thread.join();  // done is its last step
+                    }
+                    path.queue.reopen();
+                    path.queue.startAfter(m_session.lastGroup);
+                    startPathLocked(*listed);
+                    restarted << QStringLiteral("path=%1").arg(path.id);
+                }
+                continue;
+            }
+            if (has(m_retiring)) {
+                if (!m_deferred.contains(endpoint)) {
+                    m_deferred << endpoint;
+                }
+                waiting << endpoint;
+                continue;
+            }
+            addPathLocked(endpoint);
+            added << endpoint;
+        }
+    }
+    return QStringLiteral("Relays reloaded: %1 added, %2 removed, %3 waiting for their old session to end, "
+                          "restarted %4.")
+        .arg(added.isEmpty() ? QStringLiteral("none") : added.join(QStringLiteral(", ")))
+        .arg(removed.isEmpty() ? QStringLiteral("none") : removed.join(QStringLiteral(", ")))
+        .arg(waiting.isEmpty() ? QStringLiteral("none") : waiting.join(QStringLiteral(", ")))
+        .arg(restarted.isEmpty() ? QStringLiteral("none") : restarted.join(QStringLiteral(", ")));
 }
 
 bool RedundantPublisher::publishLiveObjects(const PublishConfig& cfg,
@@ -126,61 +308,36 @@ bool RedundantPublisher::publishLiveObjects(const PublishConfig& cfg,
         return false;
     }
 
-    std::vector<std::thread> threads;
-    for (int index = 0; index < pathCount(); ++index) {
-        Path& path = *m_paths[static_cast<std::size_t>(index)];
-        const PublishConfig pathCfg = pathConfig(cfg, index);
-        path.queue.reopen();
-        path.ok.store(false, std::memory_order_release);
-        path.done.store(false, std::memory_order_release);
-        // A path that the end of an earlier session stopped (a PAT change
-        // starts a new one) connects again.
-        if (!path.output->connected() && !path.output->connect(pathCfg)) {
-            qWarning("path=%d: cannot open the publish session to %s.", index, qUtf8Printable(path.endpoint));
-            path.queue.close(true);
-            path.done.store(true, std::memory_order_release);
-            continue;
+    {
+        std::lock_guard lock(m_pathsMutex);
+        m_session = Session{.active = true,
+                            .cfg = cfg,
+                            .mediaTrackName = mediaTrackName,
+                            .sideTrackNames = sideTrackNames,
+                            .catalog = catalog,
+                            .running = &running,
+                            .lastGroup = {}};
+        reapLocked();
+        for (const PathPtr& path : m_paths) {
+            path->queue.reopen();
+            startPathLocked(path);
         }
-        threads.emplace_back([this, &path, index, pathCfg, &mediaTrackName, &sideTrackNames, &catalog, &running]() {
-            PathQueue* queue = &path.queue;
-            auto next = [this, queue, &running]() -> std::optional<PublishedObject> {
-                if (!running.load(std::memory_order_acquire) || !m_connected.load(std::memory_order_acquire)) {
-                    return std::nullopt;
-                }
-                if (std::optional<PublishedObject> object = queue->pop(kPopWait)) {
-                    return object;
-                }
-                if (queue->drained()) {
-                    return std::nullopt;
-                }
-                PublishedObject nothingYet;
-                nothingYet.idle = true;
-                return nothingYet;
-            };
-            const bool ok = path.output->publishLiveObjects(pathCfg, mediaTrackName, sideTrackNames, catalog,
-                                                            std::move(next), running);
-            path.ok.store(ok, std::memory_order_release);
-            // Nobody takes from the queue of a path that has ended.
-            path.queue.close(true);
-            path.done.store(true, std::memory_order_release);
-            if (!ok) {
-                qWarning("path=%d: the publish to %s failed; the other relays carry on.", index,
-                         qUtf8Printable(path.endpoint));
-            }
-        });
     }
 
     // The producer: every Object goes to the queue of every path, which
-    // shares its payload. It stops once no path publishes.
-    const auto anyPathLeft = [this] {
-        for (const auto& path : m_paths) {
-            if (!path->done.load(std::memory_order_acquire)) {
-                return true;
+    // shares its payload. It stops once no path publishes, unless the
+    // publisher is reloadable: a path may still be added.
+    while (m_connected.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard lock(m_pathsMutex);
+            reapLocked();
+            const bool anyPathLeft = std::any_of(m_paths.begin(), m_paths.end(), [](const PathPtr& path) {
+                return !path->done.load(std::memory_order_acquire);
+            });
+            if (!anyPathLeft && !m_reloadable) {
+                break;
             }
         }
-        return false;
-    };
-    while (m_connected.load(std::memory_order_acquire) && anyPathLeft()) {
         std::optional<PublishedObject> object = nextObject();
         if (!object.has_value()) {
             break;
@@ -189,21 +346,54 @@ bool RedundantPublisher::publishLiveObjects(const PublishConfig& cfg,
         if (object->idle) {
             continue;
         }
-        for (const auto& path : m_paths) {
+        std::lock_guard lock(m_pathsMutex);
+        if (PathQueue::isMedia(*object)) {
+            m_session.lastGroup[object->trackName] = object->groupId;
+        } else if (object->trackName == QLatin1String(kCatalogTrackName) && !object->payload.isEmpty()) {
+            m_session.catalog = object->payload;
+        }
+        for (const PathPtr& path : m_paths) {
             path->queue.push(*object);
         }
     }
-    for (const auto& path : m_paths) {
-        path->queue.close();
+
+    std::vector<PathPtr> paths;
+    {
+        std::lock_guard lock(m_pathsMutex);
+        m_session.active = false;
+        m_closeDelay = std::chrono::milliseconds(cfg.closeDelayMs);
+        for (const PathPtr& path : m_paths) {
+            path->queue.close();
+        }
+        paths = m_paths;
     }
-    m_closeDelay = std::chrono::milliseconds(cfg.closeDelayMs);
-    waitForPaths();
+    waitForPaths(paths);
+    // The threads have ended (a path removed meanwhile was stopped): join
+    // them outside the lock.
+    std::vector<std::thread> threads;
+    {
+        std::lock_guard lock(m_pathsMutex);
+        for (const auto* list : {&m_paths, &m_retiring}) {
+            for (const PathPtr& path : *list) {
+                if (path->thread.joinable()) {
+                    threads.push_back(std::move(path->thread));
+                }
+            }
+        }
+    }
     for (std::thread& thread : threads) {
         thread.join();
     }
+    {
+        std::lock_guard lock(m_pathsMutex);
+        for (const PathPtr& path : m_retiring) {
+            path->done.store(true, std::memory_order_release);
+        }
+        reapLocked();
+    }
 
     bool anyOk = false;
-    for (const auto& path : m_paths) {
+    for (const PathPtr& path : paths) {
         anyOk = anyOk || path->ok.load(std::memory_order_acquire);
     }
     if (!anyOk && m_connected.load(std::memory_order_acquire)) {
@@ -212,8 +402,15 @@ bool RedundantPublisher::publishLiveObjects(const PublishConfig& cfg,
     return anyOk;
 }
 
-void RedundantPublisher::waitForPaths() {
-    const std::size_t count = m_paths.size();
+void RedundantPublisher::waitForPaths(const std::vector<PathPtr>& paths) {
+    const std::size_t count = paths.size();
+    std::vector<std::shared_ptr<IMoqOutput>> outputs;
+    {
+        std::lock_guard lock(m_pathsMutex);
+        for (const PathPtr& path : paths) {
+            outputs.push_back(path->output);
+        }
+    }
     const auto start = std::chrono::steady_clock::now();
     std::vector<std::int64_t> popped(count, 0);
     std::vector<std::chrono::steady_clock::time_point> progress(count, start);
@@ -223,7 +420,7 @@ void RedundantPublisher::waitForPaths() {
         bool waiting = false;
         const auto now = std::chrono::steady_clock::now();
         for (std::size_t index = 0; index < count; ++index) {
-            Path& path = *m_paths[index];
+            Path& path = *paths[index];
             if (path.done.load(std::memory_order_acquire)) {
                 continue;
             }
@@ -252,12 +449,14 @@ void RedundantPublisher::waitForPaths() {
             }
             if (now - progress[index] >= limit) {
                 qWarning("path=%d: %s %s for %lld ms after the source ended (%lld Objects left); stopping it.",
-                         static_cast<int>(index), qUtf8Printable(path.endpoint),
+                         path.id, qUtf8Printable(path.endpoint),
                          endSeen[index] ? "did not finish its session"
                                         : (counters.popped == 0 ? "took no Object" : "took no further Object"),
                          static_cast<long long>(limit.count()), static_cast<long long>(counters.queuedObjects));
                 stopped[index] = true;
-                path.output->stop();
+                if (outputs[index]) {
+                    outputs[index]->stop();
+                }
             }
         }
         if (!waiting) {
@@ -271,9 +470,21 @@ void RedundantPublisher::stop() {
     if (!m_connected.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
-    for (const auto& path : m_paths) {
-        path->output->stop();
-        path->queue.close();
+    std::vector<PathPtr> paths;
+    std::vector<std::shared_ptr<IMoqOutput>> outputs;
+    {
+        std::lock_guard lock(m_pathsMutex);
+        paths = m_paths;
+        paths.insert(paths.end(), m_retiring.begin(), m_retiring.end());
+        for (const PathPtr& path : paths) {
+            outputs.push_back(path->output);
+        }
+    }
+    for (std::size_t n = 0; n < paths.size(); ++n) {
+        if (outputs[n]) {
+            outputs[n]->stop();
+        }
+        paths[n]->queue.close();
     }
     emit connectionStateChanged(false, QStringLiteral("Publisher stopped"));
 }
@@ -282,25 +493,62 @@ bool RedundantPublisher::connected() const {
     return m_connected.load(std::memory_order_acquire);
 }
 
-bool RedundantPublisher::pathNamespaceAccepted(int index) const {
-    const Path& path = *m_paths.at(static_cast<std::size_t>(index));
-    return path.moqxr != nullptr && path.moqxr->namespaceAccepted();
+int RedundantPublisher::pathCount() const {
+    std::lock_guard lock(m_pathsMutex);
+    return static_cast<int>(m_paths.size());
+}
+
+std::vector<int> RedundantPublisher::pathIds(bool removed) const {
+    std::lock_guard lock(m_pathsMutex);
+    std::vector<int> ids;
+    for (const PathPtr& path : m_paths) {
+        ids.push_back(path->id);
+    }
+    if (removed) {
+        for (const auto* list : {&m_retiring, &m_retired}) {
+            for (const PathPtr& path : *list) {
+                ids.push_back(path->id);
+            }
+        }
+        std::sort(ids.begin(), ids.end());
+    }
+    return ids;
+}
+
+const RedundantPublisher::Path* RedundantPublisher::findLocked(int id) const {
+    for (const auto* list : {&m_paths, &m_retiring, &m_retired}) {
+        for (const PathPtr& path : *list) {
+            if (path->id == id) {
+                return path.get();
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool RedundantPublisher::pathNamespaceAccepted(int id) const {
+    std::lock_guard lock(m_pathsMutex);
+    const auto live = std::find_if(m_paths.begin(), m_paths.end(), [id](const PathPtr& p) { return p->id == id; });
+    return live != m_paths.end() && (*live)->moqxr != nullptr && (*live)->moqxr->namespaceAccepted();
 }
 
 QString RedundantPublisher::statsFields() {
+    std::lock_guard lock(m_pathsMutex);
     int64_t objects = -1;
     int64_t bytes = -1;
-    for (auto& path : m_paths) {
-        int64_t pathObjects = 0;
-        int64_t pathBytes = 0;
-        if (path->moqxr != nullptr && path->moqxr->sentSoFar(pathObjects, pathBytes)) {
-            path->totals.observeSent(pathObjects, pathBytes);
-        }
-        pathObjects = path->totals.observedObjects();
-        pathBytes = path->totals.observedBytes();
-        if (pathObjects >= 0) {
-            objects = std::max<int64_t>(objects, 0) + pathObjects;
-            bytes = std::max<int64_t>(bytes, 0) + pathBytes;
+    for (const auto* list : {&m_paths, &m_retiring, &m_retired}) {
+        for (const PathPtr& path : *list) {
+            int64_t pathObjects = 0;
+            int64_t pathBytes = 0;
+            if (path->moqxr != nullptr && path->moqxr->sentSoFar(pathObjects, pathBytes)) {
+                path->totals.observeSent(pathObjects, pathBytes);
+            }
+            pathObjects = path->totals.observedObjects();
+            pathBytes = path->totals.observedBytes();
+            if (pathObjects >= 0) {
+                objects = std::max<int64_t>(objects, 0) + pathObjects;
+                bytes = std::max<int64_t>(bytes, 0) + pathBytes;
+            }
         }
     }
     const auto text = [](int64_t value) { return value < 0 ? QStringLiteral("unknown") : QString::number(value); };
@@ -308,18 +556,21 @@ QString RedundantPublisher::statsFields() {
 }
 
 QString RedundantPublisher::finalFields() const {
+    std::lock_guard lock(m_pathsMutex);
     PublishTotals sum;
     int64_t pulledObjects = 0;
     int64_t pulledBytes = 0;
     int64_t sentObjects = -1;
     int64_t sentBytes = -1;
-    for (const auto& path : m_paths) {
-        pulledObjects += path->totals.pulledObjects();
-        pulledBytes += path->totals.pulledBytes();
-        const int64_t objects = path->totals.finalSentObjects();
-        if (objects >= 0) {
-            sentObjects = std::max<int64_t>(sentObjects, 0) + objects;
-            sentBytes = std::max<int64_t>(sentBytes, 0) + path->totals.finalSentBytes();
+    for (const auto* list : {&m_paths, &m_retiring, &m_retired}) {
+        for (const PathPtr& path : *list) {
+            pulledObjects += path->totals.pulledObjects();
+            pulledBytes += path->totals.pulledBytes();
+            const int64_t objects = path->totals.finalSentObjects();
+            if (objects >= 0) {
+                sentObjects = std::max<int64_t>(sentObjects, 0) + objects;
+                sentBytes = std::max<int64_t>(sentBytes, 0) + path->totals.finalSentBytes();
+            }
         }
     }
     sum.recordPulled(pulledObjects, pulledBytes);
@@ -329,28 +580,36 @@ QString RedundantPublisher::finalFields() const {
     return sum.finalFields();
 }
 
-QString RedundantPublisher::pathStatsFields(int index) {
-    Path& path = *m_paths.at(static_cast<std::size_t>(index));
+QString RedundantPublisher::pathStatsFields(int id) {
+    std::lock_guard lock(m_pathsMutex);
+    Path* path = const_cast<Path*>(findLocked(id));
+    if (path == nullptr) {
+        return QStringLiteral("path=%1 gone").arg(id);
+    }
     int64_t objects = 0;
     int64_t bytes = 0;
-    if (path.moqxr != nullptr && path.moqxr->sentSoFar(objects, bytes)) {
-        path.totals.observeSent(objects, bytes);
+    if (path->moqxr != nullptr && path->moqxr->sentSoFar(objects, bytes)) {
+        path->totals.observeSent(objects, bytes);
     }
-    const PathQueue::Counters counters = path.queue.counters();
+    const PathQueue::Counters counters = path->queue.counters();
     return QStringLiteral("path=%1 %2 dropped_objects=%3 dropped_bytes=%4 queued_bytes=%5")
-        .arg(index)
-        .arg(path.totals.sentFields())
+        .arg(id)
+        .arg(path->totals.sentFields())
         .arg(counters.droppedObjects)
         .arg(counters.droppedBytes)
         .arg(counters.queuedBytes);
 }
 
-QString RedundantPublisher::pathFinalFields(int index) const {
-    const Path& path = *m_paths.at(static_cast<std::size_t>(index));
-    const PathQueue::Counters counters = path.queue.counters();
+QString RedundantPublisher::pathFinalFields(int id) const {
+    std::lock_guard lock(m_pathsMutex);
+    const Path* path = findLocked(id);
+    if (path == nullptr) {
+        return QStringLiteral("path=%1 gone").arg(id);
+    }
+    const PathQueue::Counters counters = path->queue.counters();
     return QStringLiteral("path=%1 %2 dropped_objects=%3 dropped_bytes=%4")
-        .arg(index)
-        .arg(path.totals.finalFields())
+        .arg(id)
+        .arg(path->totals.finalFields())
         .arg(counters.droppedObjects)
         .arg(counters.droppedBytes);
 }

@@ -7,6 +7,8 @@
 #include <chrono>
 #include <deque>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -124,7 +126,9 @@ public:
                             std::function<std::optional<PublishedObject>()> nextObject,
                             std::atomic<bool>&) override {
         config = cfg;
-        if (m_fails) {
+        publishes.fetch_add(1);
+        if (m_fails || failTimes.fetch_sub(1) > 0) {
+            m_connected = false;
             return false;
         }
         while (m_gate != nullptr && !m_gate->load() && m_connected) {
@@ -150,6 +154,11 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         stoppedBeforeReturn = !m_connected;
+        // A session that takes time to close, even once stopped.
+        while (exitGate != nullptr && !exitGate->load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        returned.store(true);
         return true;
     }
     void stop() override { m_connected = false; }
@@ -168,12 +177,70 @@ public:
     // How long it takes to return once its source has ended.
     std::chrono::milliseconds holdAfterEnd{0};
     bool stoppedBeforeReturn = false;
+    // When set, the publish returns only once it is true.
+    const std::atomic<bool>* exitGate = nullptr;
+    std::atomic<bool> returned{false};
+    // Its first failTimes publishes fail at once; publishes counts them all.
+    std::atomic<int> failTimes{0};
+    std::atomic<int> publishes{0};
 
 private:
     bool m_fails = false;
     const std::atomic<bool>* m_gate = nullptr;
     std::atomic<bool> m_connected{false};
 };
+
+// The output a publisher owns, over a TestPath that the test keeps: a
+// removed path's output is freed once it has ended, and the test still reads
+// what it received.
+class SharedPath final : public IMoqOutput {
+public:
+    explicit SharedPath(std::shared_ptr<TestPath> path) : m_path(std::move(path)) {}
+    bool connect(const PublishConfig& cfg) override { return m_path->connect(cfg); }
+    bool publishLiveObjects(const PublishConfig& cfg, const QString& media, const QStringList& side,
+                            const QByteArray& catalog, std::function<std::optional<PublishedObject>()> next,
+                            std::atomic<bool>& running) override {
+        return m_path->publishLiveObjects(cfg, media, side, catalog, std::move(next), running);
+    }
+    void stop() override { m_path->stop(); }
+    bool connected() const override { return m_path->connected(); }
+
+private:
+    std::shared_ptr<TestPath> m_path;
+};
+
+// Paths made by a factory, by id. The factory runs on the thread that adds a
+// path, so the map is guarded.
+struct PathBook {
+    std::mutex mutex;
+    std::map<int, TestPath*> paths;
+    std::vector<std::shared_ptr<TestPath>> kept;
+    std::function<void(int, TestPath&)> setUp;
+    RedundantPublisher::PathFactory factory() {
+        return [this](int id) -> std::unique_ptr<IMoqOutput> {
+            auto path = std::make_shared<TestPath>();
+            if (setUp) {
+                setUp(id, *path);
+            }
+            std::lock_guard lock(mutex);
+            paths[id] = path.get();
+            kept.push_back(path);
+            return std::make_unique<SharedPath>(path);
+        };
+    }
+    TestPath* at(int id) {
+        std::lock_guard lock(mutex);
+        const auto it = paths.find(id);
+        return it == paths.end() ? nullptr : it->second;
+    }
+};
+
+bool waitFor(const std::function<bool()>& cond, int ms = 3000) {
+    for (int i = 0; i < ms / 5 && !cond(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return cond();
+}
 
 PublishConfig twoRelays() {
     PublishConfig cfg;
@@ -615,6 +682,357 @@ int main() {
         ok &= expect(!publisher.connect(cfg) && errors == 1, "endpoints: other relays are refused");
         ok &= expect(publisher.statsFields() == QStringLiteral("sent_objects=unknown sent_bytes=unknown"),
                      "stats: no sent count is unknown: " + publisher.statsFields().toStdString());
+    }
+
+
+    // Runtime relays (--endpoints-file): a reloadable publisher takes one
+    // relay; applyEndpoints() is refused by one that is not.
+    {
+        PublishConfig one;
+        one.moqEndpoints = {QStringLiteral("moqt://a.example:4433")};
+        one.moqEndpoint = one.moqEndpoints.first();
+        RedundantPublisher reloadable([](int) { return std::make_unique<TestPath>(); }, moq2ts::kPathQueueBytes);
+        reloadable.setReloadable(true);
+        ok &= expect(reloadable.connect(one), "runtime: a reloadable publisher takes one relay");
+        ok &= expect(reloadable.pathIds() == std::vector<int>{0}, "runtime: one path, id 0");
+        const QString empty = reloadable.applyEndpoints({});
+        ok &= expect(reloadable.pathIds() == std::vector<int>{0} && empty.contains(QStringLiteral("empty")),
+                     "runtime: an empty list changes nothing: " + empty.toStdString());
+        RedundantPublisher fixed([](int) { return std::make_unique<TestPath>(); }, moq2ts::kPathQueueBytes);
+        ok &= expect(fixed.connect(twoRelays()), "runtime: fixed publisher connects");
+        fixed.applyEndpoints({QStringLiteral("moqt://c.example:4433")});
+        ok &= expect(fixed.pathIds() == (std::vector<int>{0, 1}), "runtime: a fixed publisher keeps its relays");
+    }
+
+    // Runtime relays: during a publish, relay c is added and relay b removed.
+    // Path a gets every Object and is never restarted. Path c starts at the
+    // next Group, after the latest catalog. Path b ends at once, and stays in
+    // the lines printed at exit.
+    {
+        PathBook book;
+        RedundantPublisher publisher(book.factory(), moq2ts::kPathQueueBytes);
+        publisher.setReloadable(true);
+        const PublishConfig cfg = twoRelays();
+        ok &= expect(publisher.connect(cfg), "runtime add/remove: connect");
+        std::deque<PublishedObject> script;
+        for (std::uint64_t group = 0; group < 8; ++group) {
+            appendGroup(script, group);
+            if (group == 1) {
+                script.push_back(catalog(1));
+            }
+        }
+        script.push_back(catalog(2, true));
+        const std::vector<PublishedObject> sent(script.begin(), script.end());
+        std::size_t handed = 0;
+        QString addLine;
+        QString removeLine;
+        std::atomic<bool> running{true};
+        const bool published = publisher.publishLiveObjects(
+            cfg, QStringLiteral("v"), {QStringLiteral("v.timeline")}, QByteArray("{}"),
+            [&]() -> std::optional<PublishedObject> {
+                // Path a keeps up, so that the steps below fall where planned.
+                waitFor([&] { return book.at(0)->received.load() >= static_cast<int>(handed); });
+                // In the middle of Group 3 (its second Object): add c.
+                if (handed == 3 * 5 + 2) {
+                    addLine = publisher.applyEndpoints({cfg.moqEndpoints.at(0), cfg.moqEndpoints.at(1),
+                                                        QStringLiteral("moqt://c.example:4433")});
+                }
+                // At Group 5: remove b.
+                if (handed == 5 * 5 + 1) {
+                    removeLine = publisher.applyEndpoints({cfg.moqEndpoints.at(0), QStringLiteral("moqt://c.example:4433")});
+                }
+                if (script.empty()) {
+                    return std::nullopt;
+                }
+                ++handed;
+                PublishedObject next = script.front();
+                script.pop_front();
+                return next;
+            },
+            running);
+        ok &= expect(published, "runtime add/remove: the publish succeeds");
+        TestPath* a = book.at(0);
+        TestPath* b = book.at(1);
+        TestPath* c = book.at(2);
+        ok &= expect(a != nullptr && names(a->objects) == names(sent),
+                     "runtime add/remove: path a gets everything: " + (a ? names(a->objects) : std::string()));
+        ok &= expect(addLine.contains(QStringLiteral("c.example")) && removeLine.contains(QStringLiteral("path=1")),
+                     "runtime add/remove: the log lines name the changes: " + addLine.toStdString() + " / " +
+                         removeLine.toStdString());
+        if (c != nullptr && b != nullptr) {
+            const std::string got = names(c->objects);
+            ok &= expect(got.rfind("v4/0 t4 ", 0) == 0,
+                         "runtime add/remove: path c starts at the next Group: " + got);
+            ok &= expect(c->config.moqEndpoint == QStringLiteral("moqt://c.example:4433"),
+                         "runtime add/remove: path c publishes to its relay");
+            ok &= expect(got.find("c2E") != std::string::npos, "runtime add/remove: path c gets the end");
+            ok &= expect(b->stoppedBeforeReturn || b->objects.size() < sent.size(),
+                         "runtime add/remove: path b ends at once");
+            const std::string bGot = names(b->objects);
+            ok &= expect(bGot.find("v6/") == std::string::npos, "runtime add/remove: path b gets no later Group: " + bGot);
+        } else {
+            ok &= expect(false, "runtime add/remove: paths b and c exist");
+        }
+        ok &= expect(publisher.pathIds() == (std::vector<int>{0, 2}), "runtime add/remove: paths a and c publish");
+        ok &= expect(publisher.pathIds(true) == (std::vector<int>{0, 1, 2}),
+                     "runtime add/remove: the exit lines include path b");
+    }
+
+    // Runtime relays: a relay removed and listed again while its old session
+    // still closes gets a new path only once the old one has ended.
+    {
+        PathBook book;
+        std::atomic<bool> oldMayEnd{false};
+        book.setUp = [&oldMayEnd](int id, TestPath& path) {
+            if (id == 1) {
+                path.exitGate = &oldMayEnd;
+            }
+        };
+        RedundantPublisher publisher(book.factory(), moq2ts::kPathQueueBytes);
+        publisher.setReloadable(true);
+        const PublishConfig cfg = twoRelays();
+        ok &= expect(publisher.connect(cfg), "runtime re-add: connect");
+        int step = 0;
+        bool deferredSeen = false;
+        bool newPathAfterEnd = false;
+        QString reAddLine;
+        std::atomic<bool> running{true};
+        publisher.publishLiveObjects(
+            cfg, QStringLiteral("v"), {}, QByteArray("{}"),
+            [&]() -> std::optional<PublishedObject> {
+                ++step;
+                if (step == 2) {
+                    publisher.applyEndpoints({cfg.moqEndpoints.at(0)});
+                    reAddLine = publisher.applyEndpoints(cfg.moqEndpoints);
+                    deferredSeen = publisher.pathIds() == std::vector<int>{0};
+                    oldMayEnd.store(true);
+                }
+                if (step == 3) {
+                    // Not yet: the old path has to end first.
+                    waitFor([&] { return book.at(1)->returned.load(); });
+                }
+                if (step == 6) {
+                    // The producer has started the waiting path between Objects.
+                    newPathAfterEnd = publisher.pathIds() == std::vector<int>{0, 2} && book.at(1)->returned.load();
+                }
+                if (step > 40) {
+                    return std::nullopt;
+                }
+                return media(static_cast<std::uint64_t>(step / 4), static_cast<std::uint64_t>(step % 4));
+            },
+            running);
+        ok &= expect(deferredSeen && reAddLine.contains(QStringLiteral("moqt://b.example:4433 waiting")),
+                     "runtime re-add: the new path waits: " + reAddLine.toStdString());
+        ok &= expect(newPathAfterEnd, "runtime re-add: the new path starts after the old one ended");
+    }
+
+    // Runtime relays: with every path failed, a reloadable publisher keeps
+    // pulling the source, so that a relay added later still gets Objects.
+    {
+        PathBook book;
+        book.setUp = [](int, TestPath&) {};
+        RedundantPublisher publisher(
+            [&book](int id) -> std::unique_ptr<IMoqOutput> {
+                auto path = std::make_shared<TestPath>(id == 0);  // path 0 fails at once
+                std::lock_guard lock(book.mutex);
+                book.paths[id] = path.get();
+                book.kept.push_back(path);
+                return std::make_unique<SharedPath>(path);
+            },
+            moq2ts::kPathQueueBytes);
+        publisher.setReloadable(true);
+        PublishConfig one;
+        one.moqEndpoints = {QStringLiteral("moqt://a.example:4433")};
+        one.moqEndpoint = one.moqEndpoints.first();
+        one.liveSource = true;
+        ok &= expect(publisher.connect(one), "runtime revive: connect");
+        int step = 0;
+        std::atomic<bool> running{true};
+        const bool published = publisher.publishLiveObjects(
+            one, QStringLiteral("v"), {}, QByteArray("{}"),
+            [&]() -> std::optional<PublishedObject> {
+                ++step;
+                if (step == 2) {
+                    waitFor([&] { return book.at(0) != nullptr && publisher.pathCount() == 1; }, 200);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // path 0 has failed
+                    publisher.applyEndpoints({QStringLiteral("moqt://a.example:4433"), QStringLiteral("moqt://b.example:4433")});
+                }
+                if (step > 2) {
+                    waitFor([&] { return book.at(1) != nullptr && book.at(1)->received.load() >= step - 10; }, 500);
+                }
+                if (step > 21) {
+                    return std::nullopt;
+                }
+                return media(static_cast<std::uint64_t>(step / 4), static_cast<std::uint64_t>(step % 4));
+            },
+            running);
+        ok &= expect(step > 21, "runtime revive: the producer ran to the end of the source with no live path");
+        ok &= expect(book.at(1) != nullptr && !book.at(1)->objects.empty() && book.at(1)->objects.front().objectId == 0,
+                     "runtime revive: the added path gets Objects from a Group start");
+        ok &= expect(published, "runtime revive: the publish succeeds through the added path");
+    }
+
+    // Runtime relays: a relay removed while the publish waits for its paths
+    // to end (the source has ended, and path b holds its session) is stopped
+    // there, and the publish returns.
+    {
+        PathBook book;
+        book.setUp = [](int id, TestPath& path) {
+            if (id == 1) {
+                path.hangAtEnd = true;
+            }
+        };
+        RedundantPublisher publisher(book.factory(), moq2ts::kPathQueueBytes);
+        publisher.setReloadable(true);
+        publisher.setTimeouts(std::chrono::milliseconds(5000), std::chrono::milliseconds(5000));
+        const PublishConfig cfg = twoRelays();
+        ok &= expect(publisher.connect(cfg), "runtime wait-remove: connect");
+        std::deque<PublishedObject> script;
+        appendGroup(script, 0);
+        script.push_back(catalog(1, true));
+        std::thread remover([&] {
+            waitFor([&] { return book.at(1) != nullptr && book.at(1)->received.load() == 6; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            publisher.applyEndpoints({cfg.moqEndpoints.at(0)});
+        });
+        std::atomic<bool> running{true};
+        const auto start = std::chrono::steady_clock::now();
+        publisher.publishLiveObjects(
+            cfg, QStringLiteral("v"), {QStringLiteral("v.timeline")}, QByteArray("{}"),
+            [&script]() -> std::optional<PublishedObject> {
+                if (script.empty()) {
+                    return std::nullopt;
+                }
+                PublishedObject next = script.front();
+                script.pop_front();
+                return next;
+            },
+            running);
+        remover.join();
+        const auto took = std::chrono::steady_clock::now() - start;
+        ok &= expect(took < std::chrono::seconds(3), "runtime wait-remove: the removal ends the wait, not the timeout");
+        ok &= expect(publisher.pathIds() == std::vector<int>{0} && publisher.pathIds(true) == (std::vector<int>{0, 1}),
+                     "runtime wait-remove: path b is removed");
+    }
+
+    // Runtime relays across a new session (a PAT change calls
+    // publishLiveObjects again): a reload between the two calls takes effect
+    // in the second, and a moment with no path (every listed relay waits for
+    // its old session) does not fail connect().
+    {
+        PathBook book;
+        std::atomic<bool> oldMayEnd{false};
+        book.setUp = [&oldMayEnd](int id, TestPath& path) {
+            if (id == 0) {
+                path.exitGate = &oldMayEnd;
+            }
+        };
+        RedundantPublisher publisher(book.factory(), moq2ts::kPathQueueBytes);
+        publisher.setReloadable(true);
+        const PublishConfig cfg = twoRelays();
+        ok &= expect(publisher.connect(cfg), "runtime sessions: connect");
+        const auto session = [&](int groups, const std::function<void(int)>& atStep) {
+            std::deque<PublishedObject> script;
+            for (int group = 0; group < groups; ++group) {
+                appendGroup(script, static_cast<std::uint64_t>(group));
+            }
+            int step = 0;
+            std::atomic<bool> running{true};
+            return publisher.publishLiveObjects(
+                cfg, QStringLiteral("v"), {QStringLiteral("v.timeline")}, QByteArray("{}"),
+                [&]() -> std::optional<PublishedObject> {
+                    atStep(++step);
+                    if (script.empty()) {
+                        return std::nullopt;
+                    }
+                    PublishedObject next = script.front();
+                    script.pop_front();
+                    return next;
+                },
+                running);
+        };
+        // First session: remove a (its session closes slowly), then list only
+        // a: it waits, so no path is left; connect() still succeeds.
+        bool emptyConnected = false;
+        session(2, [&](int step) {
+            if (step == 3) {
+                publisher.applyEndpoints({cfg.moqEndpoints.at(1)});
+                publisher.applyEndpoints({cfg.moqEndpoints.at(0)});
+                emptyConnected = publisher.pathIds().empty() && publisher.connect(cfg);
+                oldMayEnd.store(true);
+            }
+        });
+        ok &= expect(emptyConnected, "runtime sessions: connect() with every relay waiting succeeds");
+        // Between the sessions: list a and c. a is the path that waited.
+        publisher.applyEndpoints({cfg.moqEndpoints.at(0), QStringLiteral("moqt://c.example:4433")});
+        const auto pathFor = [&](const QString& endpoint) -> TestPath* {
+            for (const int id : publisher.pathIds()) {
+                TestPath* p = book.at(id);
+                if (p != nullptr && p->config.moqEndpoint == endpoint) {
+                    return p;
+                }
+            }
+            return nullptr;
+        };
+        const bool second = session(2, [](int) {});
+        // Read after the session: a path started by it has its relay set then.
+        TestPath* a = pathFor(cfg.moqEndpoints.at(0));
+        TestPath* c = pathFor(QStringLiteral("moqt://c.example:4433"));
+        ok &= expect(publisher.pathIds().size() == 2, "runtime sessions: relays a and c have paths");
+        ok &= expect(second && c != nullptr && names(c->objects).rfind("v0/0 t0 ", 0) == 0,
+                     "runtime sessions: relay c, added between sessions, gets the second session from its start");
+        ok &= expect(a != nullptr && names(a->objects).find("v1/3") != std::string::npos,
+                     "runtime sessions: the path that waited publishes the second session");
+    }
+
+    // Runtime relays: a reload restarts a failed path whose relay is still
+    // listed, and only that one.
+    {
+        PathBook book;
+        book.setUp = [](int id, TestPath& path) {
+            if (id == 0) {
+                path.failTimes = 1;
+            }
+        };
+        RedundantPublisher publisher(book.factory(), moq2ts::kPathQueueBytes);
+        publisher.setReloadable(true);
+        const PublishConfig cfg = twoRelays();
+        ok &= expect(publisher.connect(cfg), "runtime revive-listed: connect");
+        std::deque<PublishedObject> script;
+        for (std::uint64_t group = 0; group < 6; ++group) {
+            appendGroup(script, group);
+        }
+        const std::vector<PublishedObject> sent(script.begin(), script.end());
+        std::size_t handed = 0;
+        QString line;
+        std::atomic<bool> running{true};
+        publisher.publishLiveObjects(
+            cfg, QStringLiteral("v"), {QStringLiteral("v.timeline")}, QByteArray("{}"),
+            [&]() -> std::optional<PublishedObject> {
+                waitFor([&] { return book.at(1)->received.load() >= static_cast<int>(handed); });
+                if (handed == 2 * 5 + 2) {
+                    waitFor([&] { return book.at(0)->publishes.load() == 1 && !book.at(0)->connected(); });
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    line = publisher.applyEndpoints(cfg.moqEndpoints);
+                }
+                if (script.empty()) {
+                    return std::nullopt;
+                }
+                ++handed;
+                PublishedObject next = script.front();
+                script.pop_front();
+                return next;
+            },
+            running);
+        TestPath* a = book.at(0);
+        TestPath* b = book.at(1);
+        ok &= expect(line.contains(QStringLiteral("restarted path=0")), "runtime revive-listed: the log names the restart: " +
+                                                                           line.toStdString());
+        ok &= expect(a->publishes.load() == 2 && names(a->objects).rfind("v3/0 t3 ", 0) == 0,
+                     "runtime revive-listed: path a restarts at the next Group: " + names(a->objects));
+        ok &= expect(b->publishes.load() == 1 && names(b->objects) == names(sent),
+                     "runtime revive-listed: path b is untouched and gets everything");
+        ok &= expect(publisher.pathIds() == (std::vector<int>{0, 1}), "runtime revive-listed: the ids stay");
     }
 
     if (ok) {
