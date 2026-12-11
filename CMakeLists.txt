@@ -476,6 +476,16 @@ if(UNIX AND NOT APPLE)
              --endpoint mock://local --namespace a --video none.ts)
     set_tests_properties(moq2ts-cli-initial-group-id PROPERTIES
         PASS_REGULAR_EXPRESSION "--initial-group-id must be")
+    # --endpoints-file names the relays: --config and --endpoint, which name
+    # them too, are refused with it.
+    add_test(NAME moq2ts-cli-endpoints-file-config COMMAND moq2ts-cli --config none.json
+             --endpoints-file none.txt)
+    set_tests_properties(moq2ts-cli-endpoints-file-config PROPERTIES
+        PASS_REGULAR_EXPRESSION "--config cannot be combined with --endpoints-file")
+    add_test(NAME moq2ts-cli-endpoints-file-endpoint COMMAND moq2ts-cli --endpoints-file none.txt
+             --endpoint mock://local --namespace a --video none.ts)
+    set_tests_properties(moq2ts-cli-endpoints-file-endpoint PROPERTIES
+        PASS_REGULAR_EXPRESSION "--endpoint and --endpoints-file cannot be combined")
 
     # Pure V4L2 mode-selection logic test (no Qt/libav deps).
     add_executable(moq2ts-v4l2-selection-tests
