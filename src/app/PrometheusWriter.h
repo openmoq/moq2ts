@@ -5,10 +5,9 @@
 // the moqx relay's stats/PrometheusFormat.h so that the publisher and the
 // relay answer scrapes the same way. No Qt: the GUI and tests use it too.
 
+#include <charconv>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -84,7 +83,10 @@ public:
     std::string take() { return std::move(m_out); }
 
     // Shortest text that reads back as the same double; integers have no
-    // fraction, timestamps keep milliseconds.
+    // fraction, timestamps keep milliseconds. Always with a '.': the format
+    // allows no other decimal separator, and std::to_chars, unlike printf,
+    // ignores the locale (QCoreApplication sets the system's on Unix, a ','
+    // in de_DE for example).
     static std::string formatDouble(double value) {
         if (std::isnan(value)) {
             return "NaN";
@@ -93,17 +95,11 @@ public:
             return value > 0 ? "+Inf" : "-Inf";
         }
         char buffer[64];
-        if (value == std::floor(value) && std::fabs(value) < 1e15) {
-            std::snprintf(buffer, sizeof(buffer), "%.0f", value);
-            return buffer;
-        }
-        for (int precision = 6; precision <= 17; ++precision) {
-            std::snprintf(buffer, sizeof(buffer), "%.*g", precision, value);
-            if (std::strtod(buffer, nullptr) == value) {
-                break;
-            }
-        }
-        return buffer;
+        const bool integral = value == std::floor(value) && std::fabs(value) < 1e15;
+        const std::to_chars_result result =
+            integral ? std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed, 0)
+                     : std::to_chars(buffer, buffer + sizeof(buffer), value);
+        return std::string(buffer, result.ptr);
     }
 
 private:

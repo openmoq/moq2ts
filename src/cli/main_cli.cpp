@@ -140,57 +140,93 @@ struct MetricsEndpoint {
     int port = 0;
 };
 
-// Opens the /metrics and /info endpoint for metrics, or does nothing when no
-// port is set. False, after logging it, for a setting that can never work: an
-// address that is not one, or a build without the endpoint. A port that
-// cannot be opened (one in use) is logged and the publisher runs without the
-// endpoint: a channel stays on air, and monitoring sees the target down.
-template <typename Holder>
-bool startMetricsEndpoint(const MetricsEndpoint& endpoint, const moq2ts::PublisherMetrics& metrics, Holder& server) {
-    if (endpoint.port == 0) {
-        return true;
-    }
-#ifdef MOQ2TS_HAS_METRICS_SERVER
-    QHostAddress address;
-    if (endpoint.address.compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0) {
-        address = QHostAddress(QHostAddress::LocalHost);
-    } else if (!address.setAddress(endpoint.address)) {
-        logLine(stderr, "error", QStringLiteral("--metrics-address %1 is not an IP address.").arg(endpoint.address));
-        return false;
-    }
-    server = std::make_unique<moq2ts::MetricsServer>(moq2ts::MetricsServer::Handlers{
-        .metrics = [&metrics](bool omitMetadata) {
-            return moq2ts::renderPrometheusMetrics(metrics.collect(), omitMetadata);
-        },
-        .info = [&metrics] { return moq2ts::renderMetricsInfo(metrics.collect()); },
-    });
-    if (!server->listen(address, static_cast<quint16>(endpoint.port))) {
-        logLine(stderr, "error", QStringLiteral("Cannot open the metrics endpoint on %1:%2: %3. Publishing without it.")
-                                     .arg(endpoint.address)
-                                     .arg(endpoint.port)
-                                     .arg(server->errorString()));
-        server.reset();
-        return true;
-    }
-    logLine(stderr, "metrics", QStringLiteral("Serving /metrics and /info on http://%1:%2")
-                                   .arg(endpoint.address.contains(QLatin1Char(':')) ? QLatin1Char('[') + endpoint.address + QLatin1Char(']')
-                                                                                    : endpoint.address)
-                                   .arg(server->port()));
-    return true;
-#else
-    Q_UNUSED(metrics);
-    Q_UNUSED(server);
-    logLine(stderr, "error", QStringLiteral("This build has no metrics endpoint (Qt Network was not found when it "
-                                            "was configured)."));
-    return false;
-#endif
-}
+// The /metrics and /info endpoint, on the main thread, where scrapes are
+// answered inside app.exec(). A port that cannot be opened (one in use) is
+// logged once and tried again every kRetryIntervalMs: the channel stays on air,
+// monitoring sees the target down meanwhile, and the endpoint comes up without
+// a restart once the port is free.
+class MetricsEndpointRunner {
+public:
+    static constexpr int kRetryIntervalMs = 5000;
 
+    MetricsEndpointRunner(MetricsEndpoint endpoint, const moq2ts::PublisherMetrics& metrics)
+        : m_endpoint(std::move(endpoint)),
+          m_metrics(metrics) {}
+
+    // Opens the endpoint, or does nothing when no port is set. False, after
+    // logging it, for a setting that can never work: an address that is not
+    // one, or a build without the endpoint.
+    bool start() {
+        if (!enabled()) {
+            return true;
+        }
 #ifdef MOQ2TS_HAS_METRICS_SERVER
-using MetricsServerHolder = std::unique_ptr<moq2ts::MetricsServer>;
+        if (m_endpoint.address.compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0) {
+            m_address = QHostAddress(QHostAddress::LocalHost);
+        } else if (!m_address.setAddress(m_endpoint.address)) {
+            logLine(stderr, "error", QStringLiteral("--metrics-address %1 is not an IP address.").arg(m_endpoint.address));
+            return false;
+        }
+        const moq2ts::PublisherMetrics& metrics = m_metrics;
+        m_server = std::make_unique<moq2ts::MetricsServer>(moq2ts::MetricsServer::Handlers{
+            .metrics = [&metrics](bool omitMetadata) {
+                return moq2ts::renderPrometheusMetrics(metrics.collect(), omitMetadata);
+            },
+            .info = [&metrics] { return moq2ts::renderMetricsInfo(metrics.collect()); },
+        });
+        if (listen()) {
+            return true;
+        }
+        logLine(stderr, "error", QStringLiteral("Cannot open the metrics endpoint on %1:%2: %3. Publishing without it; "
+                                                "trying again every %4 s.")
+                                     .arg(m_endpoint.address)
+                                     .arg(m_endpoint.port)
+                                     .arg(m_server->errorString())
+                                     .arg(kRetryIntervalMs / 1000));
+        m_retry.setInterval(kRetryIntervalMs);
+        QObject::connect(&m_retry, &QTimer::timeout, m_server.get(), [this] {
+            if (listen()) {
+                m_retry.stop();
+            }
+        });
+        m_retry.start();
+        return true;
 #else
-using MetricsServerHolder = std::unique_ptr<QObject>;
+        logLine(stderr, "error", QStringLiteral("This build has no metrics endpoint (Qt Network was not found when it "
+                                                "was configured)."));
+        return false;
 #endif
+    }
+
+    // Whether a port was asked for. The metrics are then sampled whether the
+    // endpoint is up or not, so that its first scrape after a retry has every
+    // count since the start.
+    bool enabled() const { return m_endpoint.port != 0; }
+
+private:
+#ifdef MOQ2TS_HAS_METRICS_SERVER
+    bool listen() {
+        if (!m_server->listen(m_address, static_cast<quint16>(m_endpoint.port))) {
+            return false;
+        }
+        logLine(stderr, "metrics", QStringLiteral("Serving /metrics and /info on http://%1:%2")
+                                       .arg(m_endpoint.address.contains(QLatin1Char(':'))
+                                                ? QLatin1Char('[') + m_endpoint.address + QLatin1Char(']')
+                                                : m_endpoint.address)
+                                       .arg(m_server->port()));
+        return true;
+    }
+#endif
+
+    MetricsEndpoint m_endpoint;
+    // Read by the endpoint only (unused in a build without one).
+    [[maybe_unused]] const moq2ts::PublisherMetrics& m_metrics;
+#ifdef MOQ2TS_HAS_METRICS_SERVER
+    QHostAddress m_address;
+    std::unique_ptr<moq2ts::MetricsServer> m_server;
+    QTimer m_retry;
+#endif
+};
 
 #ifdef MOQ2TS_HAS_SRT
 // SRT ingest into a pipe: a receive thread writes the TS it receives to the
@@ -351,8 +387,8 @@ int runConfig(QCoreApplication& app, const QString& path) {
         metrics.setGapSource([sourceGaps] { return sourceGaps->recordedCount(); });
     }
 #endif  // MOQ2TS_HAS_SRT
-    MetricsServerHolder metricsServer;
-    if (!startMetricsEndpoint(MetricsEndpoint{spec.metrics.address, spec.metrics.port}, metrics, metricsServer)) {
+    MetricsEndpointRunner metricsEndpoint(MetricsEndpoint{spec.metrics.address, spec.metrics.port}, metrics);
+    if (!metricsEndpoint.start()) {
         return 1;
     }
 
@@ -412,7 +448,7 @@ int runConfig(QCoreApplication& app, const QString& path) {
     poll.setInterval(200);
     QObject::connect(&poll, &QTimer::timeout, &app, [&]() {
         ready.poll();
-        if (metricsServer) {
+        if (metricsEndpoint.enabled()) {
             metrics.sample();
         }
         if (g_interrupted.load(std::memory_order_acquire)) {
@@ -899,8 +935,8 @@ int main(int argc, char** argv) {
     }
     // Scrapes are answered on this thread, inside app.exec(), so never once
     // what they read has gone.
-    MetricsServerHolder metricsServer;
-    if (!startMetricsEndpoint(metricsEndpoint, metrics, metricsServer)) {
+    MetricsEndpointRunner metricsRunner(metricsEndpoint, metrics);
+    if (!metricsRunner.start()) {
         return 1;
     }
 
@@ -1029,7 +1065,7 @@ int main(int argc, char** argv) {
     poll.setInterval(200);
     QObject::connect(&poll, &QTimer::timeout, &app, [&]() {
         ready.poll();
-        if (metricsServer) {
+        if (metricsRunner.enabled()) {
             metrics.sample();
         }
         if (g_interrupted.load(std::memory_order_acquire)) {

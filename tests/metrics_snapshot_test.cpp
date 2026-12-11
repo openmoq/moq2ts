@@ -10,6 +10,7 @@
 #include <QStringList>
 
 #include <atomic>
+#include <clocale>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -183,6 +184,34 @@ void testEscaping() {
     expect(moq2ts::PrometheusWriter::formatDouble(3) == "3", "integers have no fraction");
 }
 
+// QCoreApplication sets the system locale on Unix, and a de_DE one writes
+// printf("%g", 0.5) as "0,5", which Prometheus refuses. The text must not
+// change with it. Skipped when no such locale is installed (on glibc, one built
+// with localedef can be named through LOCPATH).
+void testLocaleIndependence() {
+    const std::string before = std::setlocale(LC_ALL, nullptr);
+    const std::string inC = moq2ts::renderPrometheusMetrics(sampleInputs(), false);
+    const char* commaLocale = nullptr;
+    for (const char* name : {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8", "de_DE", "fr_FR"}) {
+        if (std::setlocale(LC_ALL, name) != nullptr && std::localeconv()->decimal_point[0] == ',') {
+            commaLocale = name;
+            break;
+        }
+    }
+    if (commaLocale == nullptr) {
+        std::setlocale(LC_ALL, before.c_str());
+        std::printf("SKIP: no locale with a decimal comma installed; locale independence not checked\n");
+        return;
+    }
+    expect(moq2ts::renderPrometheusMetrics(sampleInputs(), false) == inC,
+           std::string("the /metrics text changes under ") + commaLocale);
+    expect(moq2ts::PrometheusWriter::formatDouble(0.5) == "0.5", std::string("0.5 under ") + commaLocale);
+    expect(moq2ts::PrometheusWriter::formatDouble(1796994725.4569666) == "1796994725.4569666",
+           std::string("a timestamp under ") + commaLocale);
+    expect(moq2ts::PrometheusWriter::formatDouble(1.5e-7) == "1.5e-07", std::string("an exponent under ") + commaLocale);
+    std::setlocale(LC_ALL, before.c_str());
+}
+
 void testOptionalFamilies() {
     // What an SDK without the Step 2 figures, one relay and no SRT give.
     moq2ts::MetricsInputs in;
@@ -344,6 +373,7 @@ int main(int argc, char** argv) {
     testGolden();
     testFormatRules();
     testEscaping();
+    testLocaleIndependence();
     testOptionalFamilies();
     testInfo();
     testCountersKeepGoingUp();
