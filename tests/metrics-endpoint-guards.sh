@@ -2,7 +2,8 @@
 # Starts moq2ts-cli with --metrics-port, scrapes /metrics and /info, and checks
 # the answers: status, content type, the Step 1 families, the namespace label
 # in the moqx form, 404 and 405, and that a second CLI whose port is already in
-# use logs the error and keeps publishing. Runs `promtool check metrics` when promtool is installed.
+# use logs the error, keeps publishing, and opens the endpoint once the port is
+# free. Runs `promtool check metrics` when promtool is installed.
 #
 # usage: metrics-endpoint-guards.sh [path/to/moq2ts-cli]
 #
@@ -21,11 +22,14 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
 WORK="$(mktemp -d)"
 CLI_PID=""
+SECOND=""
 cleanup() {
-    if [ -n "$CLI_PID" ] && kill -0 "$CLI_PID" 2>/dev/null; then
-        kill -TERM "$CLI_PID" 2>/dev/null || true
-        wait "$CLI_PID" 2>/dev/null || true
-    fi
+    for pid in "$CLI_PID" "$SECOND"; do
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
     exec 3>&- 2>/dev/null || true
     rm -rf "$WORK"
 }
@@ -110,7 +114,8 @@ else
 fi
 
 # A second CLI on the same port logs the error and publishes without the
-# endpoint: a channel stays on air when its metrics port is taken.
+# endpoint: a channel stays on air when its metrics port is taken. Once the
+# port is free, it opens the endpoint itself, without a restart.
 "$CLI" --endpoint mock://local --namespace live/ch2 --video "$FIFO" --unmodified --metrics-port "$PORT" \
     >"$WORK/cli2.out" 2>"$WORK/cli2.err" &
 SECOND=$!
@@ -118,10 +123,21 @@ for _ in $(seq 1 50); do grep -q 'Cannot open the metrics endpoint' "$WORK/cli2.
 grep -q 'Cannot open the metrics endpoint.*Publishing without it' "$WORK/cli2.err" || fail "the port error was not reported"
 sleep 1
 kill -0 "$SECOND" 2>/dev/null || fail "a CLI whose metrics port is in use stopped"
-kill -TERM "$SECOND" 2>/dev/null || true
-wait "$SECOND" 2>/dev/null || true
 
 # The first CLI is still up and still serving.
 http_get "$PORT" /metrics | head -1 | grep -q ' 200 ' || fail "the first CLI stopped serving"
+
+# Free the port: the second CLI takes it within one retry (5 s).
+kill -TERM "$CLI_PID" 2>/dev/null || true
+wait "$CLI_PID" 2>/dev/null || true
+CLI_PID=""
+for _ in $(seq 1 100); do grep -q 'Serving /metrics' "$WORK/cli2.err" 2>/dev/null && break; sleep 0.1; done
+grep -q "Serving /metrics and /info on http://127.0.0.1:${PORT}" "$WORK/cli2.err" \
+    || { cat "$WORK/cli2.err" >&2; fail "the second CLI did not open the endpoint once the port was free"; }
+kill -0 "$SECOND" 2>/dev/null || fail "the second CLI stopped while it retried"
+http_get "$PORT" /metrics | grep -q 'namespace="live-ch2"' || fail "the endpoint that came up is not the second CLI's"
+kill -TERM "$SECOND" 2>/dev/null || true
+wait "$SECOND" 2>/dev/null || true
+SECOND=""
 
 printf 'metrics endpoint guards passed\n'

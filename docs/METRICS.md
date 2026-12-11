@@ -22,7 +22,7 @@ With `--config`, put the endpoint in the file instead:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--metrics-port <port>` | off | Serve `/metrics` and `/info` on this TCP port (1 to 65535). If the port cannot be opened (another process holds it), moq2ts logs an error and publishes without the endpoint, so the channel stays on air and the scrape target shows as down |
+| `--metrics-port <port>` | off | Serve `/metrics` and `/info` on this TCP port (1 to 65535). If the port cannot be opened (another process holds it), moq2ts logs an error and publishes without the endpoint, so the channel stays on air and the scrape target shows as down. It tries the port again every 5 s, and the endpoint comes up, with every count since the start, once the port is free: no restart needed. moq2ts exits with status 1 if the build has no metrics endpoint |
 | `--metrics-address <ip>` | `127.0.0.1` | The address the endpoint binds. Needs `--metrics-port`. moq2ts exits with status 1 if it is not an IP address |
 
 The endpoint has no authentication and no TLS. Keep it on the loopback address
@@ -163,8 +163,10 @@ intervals and give the rule a `for:` clause, instead of a threshold of a few
 seconds.
 
 ```promql
-# Nothing reached the relay for 30 s while the source produces media.
-rate(moq_publisher_objects_sent_total[1m]) == 0 and rate(moq_publisher_media_objects_total[1m]) > 0
+# Nothing reached a relay for 1 min while the source produces media; one alert
+# per path. Only the sent count carries path, so the match must ignore it.
+rate(moq_publisher_objects_sent_total[1m]) == 0
+  and ignoring(path) rate(moq_publisher_media_objects_total[1m]) > 0
 
 # No media Object left the pipeline for 3 scrape intervals (10 s here), for: 1m.
 time() - moq_publisher_last_object_pulled_timestamp_seconds > 30
@@ -172,7 +174,7 @@ time() - moq_publisher_last_object_pulled_timestamp_seconds > 30
 # The encoder is not connected, for: 30s.
 moq_publisher_srt_connected == 0
 
-# The endpoint is gone (process down, or its port could not be opened), for: 1m.
+# The endpoint is gone (process down, or its port still held by another process), for: 1m.
 up{job="moq-publisher"} == 0
 
 # The relay refuses the namespace.
