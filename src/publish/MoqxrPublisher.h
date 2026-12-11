@@ -23,6 +23,10 @@ class Publisher;
 
 namespace moq2ts {
 
+// Why a relay URL cannot be published to, or empty when it can, by the rules
+// of the publish itself. mock:// (the test transport) is always usable.
+QString endpointError(const QString& endpoint);
+
 // The Track Name of the catalog track: MSF -01 Section 5 makes it "catalog".
 inline constexpr char kCatalogTrackName[] = "catalog";
 

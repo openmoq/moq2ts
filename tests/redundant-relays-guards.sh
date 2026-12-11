@@ -15,12 +15,19 @@ grep -q 'parser.values(QStringLiteral("endpoint"))' "$CLI" \
 
 # One endpoint keeps the old code path: no endpoint list, no composite, and
 # the MoqxrPublisher publishes alone.
-grep -q 'if (endpoints.size() > 1) {' "$CLI" \
-  || fail "the CLI must fill the endpoint list only for several endpoints"
+grep -q 'if (endpoints.size() > 1 || !endpointsFile.isEmpty()) {' "$CLI" \
+  || fail "the CLI must fill the endpoint list only for several endpoints or an endpoints file"
 grep -q 'static bool needed(const PublishConfig& cfg) { return cfg.moqEndpoints.size() > 1; }' "$REDUNDANT_H" \
   || fail "RedundantPublisher::needed must be true only for several endpoints"
-grep -q 'if (!moq2ts::RedundantPublisher::needed(cfg)) {' "$CLI" \
-  || fail "the CLI must make a RedundantPublisher only when it is needed"
+grep -q 'if (!moq2ts::RedundantPublisher::needed(cfg) && !reloadable) {' "$CLI" \
+  || fail "the CLI must make a RedundantPublisher only when it is needed or reloadable"
+
+# --endpoints-file always publishes through a reloadable RedundantPublisher,
+# even for one relay, so that a reload can add a relay.
+grep -q 'makeRedundantPublisher(app, cfg, failed, !endpointsFile.isEmpty());' "$CLI" \
+  || fail "the CLI must make a reloadable RedundantPublisher for an endpoints file"
+grep -q 'redundant->setReloadable(reloadable);' "$CLI" \
+  || fail "makeRedundantPublisher must make the publisher reloadable when asked"
 [ "$(grep -c 'redundant ? static_cast<moq2ts::IMoqOutput\*>(redundant.get()) : &publisher;' "$CLI")" -eq 2 ] \
   || fail "both CLI paths must publish through the MoqxrPublisher when there is one relay"
 

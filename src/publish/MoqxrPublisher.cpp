@@ -36,11 +36,21 @@ bool useMockTransport(const moq2ts::PublishConfig& cfg) {
     return cfg.moqEndpoint.trimmed().startsWith(QStringLiteral("mock://"), Qt::CaseInsensitive);
 }
 
-#ifdef MOQ2TS_HAS_MOQXR
-openmoq::publisher::transport::EndpointConfig parseEndpoint(const QString& rawEndpoint) {
-    using namespace openmoq::publisher::transport;
+// A relay URL split into what moqxr's EndpointConfig takes. The publish
+// (parseEndpoint) and the check of a relay list (moq2ts::endpointError) share
+// it, so that a list is refused for exactly the URLs a publish would fail on.
+struct EndpointParts {
+    bool hadScheme = false;
+    bool webTransport = false;
+    std::string host;
+    std::uint16_t port = 0;
+    std::string path;
+    bool pathExplicit = false;
+};
 
-    EndpointConfig endpoint;
+// Empty when rawEndpoint is host:port, moqt://host:port[/path], or
+// http(s)://host:port[/path]; otherwise why it is not.
+std::string splitEndpoint(const QString& rawEndpoint, EndpointParts& parts) {
     std::string authority = rawEndpoint.trimmed().toStdString();
     const auto consumeScheme = [&](const char* prefix) {
         const std::string value(prefix);
@@ -55,36 +65,62 @@ openmoq::publisher::transport::EndpointConfig parseEndpoint(const QString& rawEn
     const bool hadHttps = consumeScheme("https://");
     const bool hadHttp = consumeScheme("http://");
     if (hadMoqt || hadHttps || hadHttp) {
+        parts.hadScheme = true;
+        parts.webTransport = hadHttps || hadHttp;
         const std::size_t slash = authority.find('/');
         if (slash != std::string::npos) {
-            endpoint.path = authority.substr(slash);
-            endpoint.path_explicit = true;
+            parts.path = authority.substr(slash);
+            parts.pathExplicit = true;
             authority = authority.substr(0, slash);
         } else if (hadHttps || hadHttp) {
-            endpoint.path.clear();
-            endpoint.path.push_back('/');
-            endpoint.path_explicit = true;
+            parts.path = "/";
+            parts.pathExplicit = true;
         }
-        endpoint.transport = (hadHttps || hadHttp) ? TransportKind::kWebTransport : TransportKind::kRawQuic;
     }
 
     const std::size_t colon = authority.rfind(':');
     if (colon == std::string::npos || colon == 0 || colon + 1 >= authority.size()) {
-        throw std::runtime_error("endpoint must be host:port, moqt://host:port/path, or https://host:port/path");
+        return "endpoint must be host:port, moqt://host:port/path, or https://host:port/path";
     }
-    endpoint.host = authority.substr(0, colon);
+    parts.host = authority.substr(0, colon);
     // An IPv6 literal is written [addr]:port; the resolver wants the bare address.
-    if (endpoint.host.size() >= 2 && endpoint.host.front() == '[' && endpoint.host.back() == ']') {
-        endpoint.host = endpoint.host.substr(1, endpoint.host.size() - 2);
-        if (endpoint.host.empty()) {
-            throw std::runtime_error("endpoint has an empty IPv6 address");
+    if (parts.host.size() >= 2 && parts.host.front() == '[' && parts.host.back() == ']') {
+        parts.host = parts.host.substr(1, parts.host.size() - 2);
+        if (parts.host.empty()) {
+            return "endpoint has an empty IPv6 address";
         }
     }
-    const int port = std::stoi(authority.substr(colon + 1));
-    if (port <= 0 || port > 65535) {
-        throw std::runtime_error("endpoint port must be between 1 and 65535");
+    const std::string digits = authority.substr(colon + 1);
+    if (digits.size() > 5 || digits.find_first_not_of("0123456789") != std::string::npos) {
+        return "endpoint port must be between 1 and 65535";
     }
-    endpoint.port = static_cast<std::uint16_t>(port);
+    const int port = std::stoi(digits);
+    if (port <= 0 || port > 65535) {
+        return "endpoint port must be between 1 and 65535";
+    }
+    parts.port = static_cast<std::uint16_t>(port);
+    return {};
+}
+
+#ifdef MOQ2TS_HAS_MOQXR
+openmoq::publisher::transport::EndpointConfig parseEndpoint(const QString& rawEndpoint) {
+    using namespace openmoq::publisher::transport;
+
+    EndpointParts parts;
+    const std::string error = splitEndpoint(rawEndpoint, parts);
+    if (!error.empty()) {
+        throw std::runtime_error(error);
+    }
+    EndpointConfig endpoint;
+    if (parts.hadScheme) {
+        endpoint.transport = parts.webTransport ? TransportKind::kWebTransport : TransportKind::kRawQuic;
+    }
+    if (parts.pathExplicit) {
+        endpoint.path = parts.path;
+        endpoint.path_explicit = true;
+    }
+    endpoint.host = parts.host;
+    endpoint.port = parts.port;
     if (endpoint.transport == TransportKind::kWebTransport && !endpoint.path_explicit) {
         endpoint.path.clear();
         endpoint.path.push_back('/');
@@ -177,6 +213,14 @@ void setAwaitSubscriberIndefinitely(Config& config, bool enabled) {
 } // namespace
 
 namespace moq2ts {
+
+QString endpointError(const QString& endpoint) {
+    if (endpoint.trimmed().startsWith(QStringLiteral("mock://"), Qt::CaseInsensitive)) {
+        return {};
+    }
+    EndpointParts parts;
+    return QString::fromStdString(splitEndpoint(endpoint, parts));
+}
 
 MoqxrPublisher::MoqxrPublisher(QObject* parent)
     : QObject(parent) {}
