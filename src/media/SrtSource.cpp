@@ -184,18 +184,33 @@ void SrtSource::receiveLoop(int sock, int pipeFd, std::atomic<bool>& stopRequest
 
     TsRingBuffer ring(kRingCapacityBytes);
     std::uint64_t reportedDrops = 0;
+    // What of ring.droppedBytes() linkStats already has.
+    std::uint64_t countedDrops = 0;
     auto lastDropLog = std::chrono::steady_clock::now() - std::chrono::hours(1);
     auto lastStatsLog = lastDropLog;
     auto lastLossLog = lastDropLog;
     // The figures describe this connection only.
+    // A last reading first, so that the totals keep what the connection
+    // counted since the last once-per-second one.
     struct ClearOnReturn {
         LinkStatsSnapshot* stats;
+        int sock;
         ~ClearOnReturn() {
-            if (stats != nullptr) {
-                stats->clear();
+            if (stats == nullptr) {
+                return;
             }
+            SRT_TRACEBSTATS st{};
+            if (srt_bstats(sock, &st, 0) == 0) {
+                stats->store({.rttMs = st.msRTT,
+                              .received = st.pktRecvTotal,
+                              .lost = st.pktRcvLossTotal,
+                              .retransmitted = st.pktRcvRetrans,
+                              .dropped = st.pktRcvDropTotal,
+                              .bufferMs = st.msRcvBuf});
+            }
+            stats->clear();
         }
-    } clearOnReturn{linkStats};
+    } clearOnReturn{linkStats, sock};
     int64_t lastRcvDrop = 0;
     int64_t lastRcvLoss = 0;
     char buf[kBufSize];
@@ -365,6 +380,10 @@ void SrtSource::receiveLoop(int sock, int pipeFd, std::atomic<bool>& stopRequest
         // only per buffer's-worth hid small drops entirely, which made a real media
         // gap look like it had no local cause.
         const std::uint64_t dropped = ring.droppedBytes();
+        if (linkStats != nullptr && dropped > countedDrops) {
+            linkStats->addRingDropped(dropped - countedDrops);
+            countedDrops = dropped;
+        }
         if (dropped > reportedDrops && now - lastDropLog >= std::chrono::seconds(2)) {
             qWarning() << "[SRT] ring dropped" << (dropped - reportedDrops)
                        << "bytes (total" << dropped << ") - consumer behind; the published stream has a gap "

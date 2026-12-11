@@ -42,6 +42,7 @@ public:
         }
         if (m_gaps.empty() || m_gaps.back().first < offset) {
             m_gaps.emplace_back(offset, causes);
+            ++m_recorded;
         } else if (m_gaps.back().first == offset) {
             m_gaps.back().second |= causes;
         }
@@ -71,9 +72,17 @@ public:
         return taken;
     }
 
+    // How many gaps were recorded since the log was made, taken or not (a
+    // second cause at the offset of the last gap adds none).
+    std::uint64_t recordedCount() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_recorded;
+    }
+
 private:
     mutable std::mutex m_mutex;
     std::deque<std::pair<std::uint64_t, unsigned>> m_gaps;   // offset, causes
+    std::uint64_t m_recorded = 0;
 };
 
 } // namespace moq2ts

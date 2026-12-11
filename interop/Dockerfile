@@ -74,7 +74,7 @@ RUN set -eu; base="https://raw.githubusercontent.com/${RUNNER_REPO}/${RUNNER_COM
 
 FROM tools AS runtime
 RUN set -eu; \
-    apt-get install -y --no-install-recommends libqt6core6t64 libqt6gui6t64 libavcodec60 libavdevice60 \
+    apt-get install -y --no-install-recommends libqt6core6t64 libqt6gui6t64 libqt6network6t64 libavcodec60 libavdevice60 \
         libavformat60 libavutil58 libswresample4 libswscale7 libopus0 libopenh264-7 libsrt1.5-openssl libssl3t64; \
     apt-get purge -y curl; apt-get autoremove -y; rm -rf /var/lib/apt/lists/*
 COPY --from=publisher /build/moq2ts-cli /app/moq2ts-cli

@@ -27,11 +27,12 @@
 #ifdef MOQ2TS_HAS_SRT
 #include <unistd.h>
 
-#include "media/SourceGapLog.h"
 #include "media/SrtSource.h"
 #endif
+#include "media/SourceGapLog.h"
 
 #include "app/PublishConfig.h"
+#include "app/PublisherMetrics.h"
 #include "media/LivePipeline.h"
 #include "publish/MoqxrPublisher.h"
 #include "publish/RedundantPublisher.h"
@@ -39,6 +40,12 @@
 #ifdef MOQ2TS_HAS_MPTS
 #include "app/PublisherSpec.h"
 #include "media/MptsPipeline.h"
+#endif
+
+#ifdef MOQ2TS_HAS_METRICS_SERVER
+#include <QHostAddress>
+
+#include "app/MetricsServer.h"
 #endif
 
 namespace {
@@ -126,6 +133,101 @@ void printPathLines(const char* tag, moq2ts::RedundantPublisher& redundant, bool
     std::fflush(stdout);
 }
 
+// Where --metrics-port (or "metrics" in a --config file) asks for the
+// /metrics endpoint. port 0: none.
+struct MetricsEndpoint {
+    QString address = QStringLiteral("127.0.0.1");
+    int port = 0;
+};
+
+// The /metrics and /info endpoint, on the main thread, where scrapes are
+// answered inside app.exec(). A port that cannot be opened (one in use) is
+// logged once and tried again every kRetryIntervalMs: the channel stays on air,
+// monitoring sees the target down meanwhile, and the endpoint comes up without
+// a restart once the port is free.
+class MetricsEndpointRunner {
+public:
+    static constexpr int kRetryIntervalMs = 5000;
+
+    MetricsEndpointRunner(MetricsEndpoint endpoint, const moq2ts::PublisherMetrics& metrics)
+        : m_endpoint(std::move(endpoint)),
+          m_metrics(metrics) {}
+
+    // Opens the endpoint, or does nothing when no port is set. False, after
+    // logging it, for a setting that can never work: an address that is not
+    // one, or a build without the endpoint.
+    bool start() {
+        if (!enabled()) {
+            return true;
+        }
+#ifdef MOQ2TS_HAS_METRICS_SERVER
+        if (m_endpoint.address.compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0) {
+            m_address = QHostAddress(QHostAddress::LocalHost);
+        } else if (!m_address.setAddress(m_endpoint.address)) {
+            logLine(stderr, "error", QStringLiteral("--metrics-address %1 is not an IP address.").arg(m_endpoint.address));
+            return false;
+        }
+        const moq2ts::PublisherMetrics& metrics = m_metrics;
+        m_server = std::make_unique<moq2ts::MetricsServer>(moq2ts::MetricsServer::Handlers{
+            .metrics = [&metrics](bool omitMetadata) {
+                return moq2ts::renderPrometheusMetrics(metrics.collect(), omitMetadata);
+            },
+            .info = [&metrics] { return moq2ts::renderMetricsInfo(metrics.collect()); },
+        });
+        if (listen()) {
+            return true;
+        }
+        logLine(stderr, "error", QStringLiteral("Cannot open the metrics endpoint on %1:%2: %3. Publishing without it; "
+                                                "trying again every %4 s.")
+                                     .arg(m_endpoint.address)
+                                     .arg(m_endpoint.port)
+                                     .arg(m_server->errorString())
+                                     .arg(kRetryIntervalMs / 1000));
+        m_retry.setInterval(kRetryIntervalMs);
+        QObject::connect(&m_retry, &QTimer::timeout, m_server.get(), [this] {
+            if (listen()) {
+                m_retry.stop();
+            }
+        });
+        m_retry.start();
+        return true;
+#else
+        logLine(stderr, "error", QStringLiteral("This build has no metrics endpoint (Qt Network was not found when it "
+                                                "was configured)."));
+        return false;
+#endif
+    }
+
+    // Whether a port was asked for. The metrics are then sampled whether the
+    // endpoint is up or not, so that its first scrape after a retry has every
+    // count since the start.
+    bool enabled() const { return m_endpoint.port != 0; }
+
+private:
+#ifdef MOQ2TS_HAS_METRICS_SERVER
+    bool listen() {
+        if (!m_server->listen(m_address, static_cast<quint16>(m_endpoint.port))) {
+            return false;
+        }
+        logLine(stderr, "metrics", QStringLiteral("Serving /metrics and /info on http://%1:%2")
+                                       .arg(m_endpoint.address.contains(QLatin1Char(':'))
+                                                ? QLatin1Char('[') + m_endpoint.address + QLatin1Char(']')
+                                                : m_endpoint.address)
+                                       .arg(m_server->port()));
+        return true;
+    }
+#endif
+
+    MetricsEndpoint m_endpoint;
+    // Read by the endpoint only (unused in a build without one).
+    [[maybe_unused]] const moq2ts::PublisherMetrics& m_metrics;
+#ifdef MOQ2TS_HAS_METRICS_SERVER
+    QHostAddress m_address;
+    std::unique_ptr<moq2ts::MetricsServer> m_server;
+    QTimer m_retry;
+#endif
+};
+
 #ifdef MOQ2TS_HAS_SRT
 // SRT ingest into a pipe: a receive thread writes the TS it receives to the
 // write end, and the pipeline reads readPath(). stop() and the destructor stop
@@ -179,6 +281,24 @@ public:
     // The SRT link figures of the current connection, none without one.
     std::optional<moq2ts::SrtSource::LinkStats> linkStats() const { return m_linkStats.load(); }
 
+    // For /metrics: the link of the current connection, the packet counts of
+    // every connection, and what the receive ring discarded.
+    moq2ts::SrtMetrics metrics() const {
+        moq2ts::SrtMetrics out;
+        if (const auto link = m_linkStats.load()) {
+            out.connected = true;
+            out.rttSeconds = link->rttMs / 1000.0;
+            out.bufferSeconds = static_cast<double>(link->bufferMs) / 1000.0;
+        }
+        const moq2ts::SrtSource::LinkTotals totals = m_linkStats.totals();
+        out.packetsReceived = static_cast<std::uint64_t>(totals.received);
+        out.packetsLost = static_cast<std::uint64_t>(totals.lost);
+        out.packetsRetransmitted = static_cast<std::uint64_t>(totals.retransmitted);
+        out.packetsDropped = static_cast<std::uint64_t>(totals.dropped);
+        out.ringDroppedBytes = m_linkStats.ringDroppedBytes();
+        return out;
+    }
+
     void stop() {
         m_stop.store(true, std::memory_order_release);
         // The receive thread must be gone before srt_cleanup() tears down libsrt.
@@ -227,6 +347,7 @@ int runConfig(QCoreApplication& app, const QString& path) {
     mpts.strictStart = spec.strictStart;
 
     const bool useSrt = !spec.srt.mode.isEmpty();
+    moq2ts::PublisherMetrics metrics(spec.relay, MOQ2TS_VERSION, "mpts");
 #ifndef MOQ2TS_HAS_SRT
     if (useSrt) {
         logLine(stderr, "error",
@@ -262,8 +383,14 @@ int runConfig(QCoreApplication& app, const QString& path) {
         }
         mpts.sourcePath = srtIngest.readPath();
         mpts.sourceGaps = sourceGaps;
+        metrics.setSrtSource([&srtIngest] { return srtIngest.metrics(); });
+        metrics.setGapSource([sourceGaps] { return sourceGaps->recordedCount(); });
     }
 #endif  // MOQ2TS_HAS_SRT
+    MetricsEndpointRunner metricsEndpoint(MetricsEndpoint{spec.metrics.address, spec.metrics.port}, metrics);
+    if (!metricsEndpoint.start()) {
+        return 1;
+    }
 
     std::atomic<bool> failed{false};
     moq2ts::MoqxrPublisher publisher;
@@ -274,6 +401,11 @@ int runConfig(QCoreApplication& app, const QString& path) {
     QObject::connect(&pipeline, &moq2ts::MptsPipeline::status, &app, [](const QString& m) {
         logLine(stderr, "status", m);
     });
+    // moq_publisher_media_objects_total and _bytes_total: emitted from the
+    // publish thread, hence direct.
+    QObject::connect(&pipeline, &moq2ts::MptsPipeline::mediaTotals, &app,
+                     [&metrics](qint64 objects, qint64 bytes) { metrics.setMediaTotals(objects, bytes); },
+                     Qt::DirectConnection);
     QObject::connect(&pipeline, &moq2ts::MptsPipeline::error, &app, [&failed](const QString& m) {
         failed.store(true, std::memory_order_release);
         logLine(stderr, "error", m);
@@ -306,6 +438,7 @@ int runConfig(QCoreApplication& app, const QString& path) {
         logLine(stderr, "error", QStringLiteral("Could not open MOQ publish session."));
         return 1;
     }
+    metrics.watch(publisher, redundant.get());
     pipeline.start(spec.relay, mpts, output);
 
     // As in main(): poll for SIGINT/SIGTERM and for the end of every program.
@@ -315,6 +448,9 @@ int runConfig(QCoreApplication& app, const QString& path) {
     poll.setInterval(200);
     QObject::connect(&poll, &QTimer::timeout, &app, [&]() {
         ready.poll();
+        if (metricsEndpoint.enabled()) {
+            metrics.sample();
+        }
         if (g_interrupted.load(std::memory_order_acquire)) {
             logLine(stderr, "status", QStringLiteral("Interrupted; stopping."));
             app.quit();
@@ -477,6 +613,14 @@ int main(int argc, char** argv) {
     //   { "srt_callers": [{ "id": "...", "srt": { "mode": "caller", "host": "...", "port": N, "latency_ms": N } }] }
     addValue(QStringLiteral("srt-config"), QStringLiteral("SRT config JSON file (moqxr-compatible format)."),
              QStringLiteral("path"));
+    addValue(QStringLiteral("metrics-port"),
+             QStringLiteral("Serve Prometheus metrics on GET /metrics, and GET /info, on this TCP port (1-65535). "
+                            "Off by default. The endpoint has no authentication: keep it on the loopback address or a "
+                            "management network."),
+             QStringLiteral("port"));
+    addValue(QStringLiteral("metrics-address"),
+             QStringLiteral("The address --metrics-port binds."),
+             QStringLiteral("ip"), QStringLiteral("127.0.0.1"));
     addValue(QStringLiteral("config"),
              QStringLiteral("Publish several programs of one live source as per-program tracks, as this JSON "
                             "configuration states (relay, ingest, programs). Takes no other option."),
@@ -606,6 +750,21 @@ int main(int argc, char** argv) {
         }
     }
     cfg.retainNullPackets = parser.isSet(QStringLiteral("retain-null"));
+    MetricsEndpoint metricsEndpoint;
+    metricsEndpoint.address = parser.value(QStringLiteral("metrics-address"));
+    if (parser.isSet(QStringLiteral("metrics-port"))) {
+        bool portOk = false;
+        metricsEndpoint.port = parser.value(QStringLiteral("metrics-port")).toInt(&portOk);
+        if (!portOk || metricsEndpoint.port < 1 || metricsEndpoint.port > 65535) {
+            logLine(stderr, "error", QStringLiteral("--metrics-port must be a port from 1 to 65535."));
+            return 2;
+        }
+    } else if (parser.isSet(QStringLiteral("metrics-address"))) {
+        logLine(stderr, "error", QStringLiteral("--metrics-address needs --metrics-port."));
+        return 2;
+    }
+    // The SRT ingest's gap log, for /metrics.
+    std::shared_ptr<moq2ts::SourceGapLog> metricsGaps;
 
     // SRT ingest: if --srt-config is set, parse the JSON, connect to the first
     // SRT caller entry, and pipe TS data to M2tsPacketizer via a FIFO.
@@ -692,6 +851,7 @@ int main(int argc, char** argv) {
         // The packetizer starts a Group where the receive thread skipped ahead.
         auto sourceGaps = std::make_shared<moq2ts::SourceGapLog>();
         cfg.sourceGaps = sourceGaps;
+        metricsGaps = sourceGaps;
         const QString err = srtIngest.start(srtCfg, resyncPid, sourceGaps);
         if (!err.isEmpty()) {
             logLine(stderr, "error", err);
@@ -764,6 +924,22 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    moq2ts::PublisherMetrics metrics(cfg, MOQ2TS_VERSION, cfg.transparentMode ? "transparent" : "per_program");
+#ifdef MOQ2TS_HAS_SRT
+    if (useSrt) {
+        metrics.setSrtSource([&srtIngest] { return srtIngest.metrics(); });
+    }
+#endif
+    if (metricsGaps) {
+        metrics.setGapSource([metricsGaps] { return metricsGaps->recordedCount(); });
+    }
+    // Scrapes are answered on this thread, inside app.exec(), so never once
+    // what they read has gone.
+    MetricsEndpointRunner metricsRunner(metricsEndpoint, metrics);
+    if (!metricsRunner.start()) {
+        return 1;
+    }
+
     std::atomic<bool> failed{false};
     moq2ts::MoqxrPublisher publisher;
     // Declared before the pipeline, so that it outlives it.
@@ -820,7 +996,8 @@ int main(int argc, char** argv) {
                      [totals](int64_t objects, int64_t bytes) { totals->publish.recordSent(objects, bytes); },
                      Qt::DirectConnection);
     QObject::connect(&pipeline, &moq2ts::LivePipeline::stats, &app,
-                     [totals](int64_t objects, int64_t bytes, int64_t groups) {
+                     [totals, &metrics](int64_t objects, int64_t bytes, int64_t groups) {
+                         metrics.setMediaTotals(objects, bytes);
                          totals->objects.store(objects, std::memory_order_relaxed);
                          totals->bytes.store(bytes, std::memory_order_relaxed);
                          totals->groups.store(groups, std::memory_order_relaxed);
@@ -876,6 +1053,7 @@ int main(int argc, char** argv) {
         logLine(stderr, "error", QStringLiteral("Could not open MOQ publish session."));
         return 1;
     }
+    metrics.watch(publisher, redundant.get());
 
     pipeline.start(cfg, output);
 
@@ -887,6 +1065,9 @@ int main(int argc, char** argv) {
     poll.setInterval(200);
     QObject::connect(&poll, &QTimer::timeout, &app, [&]() {
         ready.poll();
+        if (metricsRunner.enabled()) {
+            metrics.sample();
+        }
         if (g_interrupted.load(std::memory_order_acquire)) {
             logLine(stderr, "status", QStringLiteral("Interrupted; stopping."));
             pipeline.requestStop();

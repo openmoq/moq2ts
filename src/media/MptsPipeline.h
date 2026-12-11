@@ -93,6 +93,11 @@ signals:
     // The publisher's first pull: every program queue dropped what it held,
     // so what the source sends from now on is what the tracks start with.
     void atLiveEdge();
+    // The media Objects of every program handed to the publisher so far, and
+    // their payload bytes: not the catalog, the timeline records, or the track
+    // ends. Emitted from the publish thread for each such Object, as
+    // LivePipeline::stats.
+    void mediaTotals(qint64 objects, qint64 bytes);
 
 private:
     struct Shared;

@@ -355,4 +355,24 @@ QString RedundantPublisher::pathFinalFields(int index) const {
         .arg(counters.droppedBytes);
 }
 
+void RedundantPublisher::fillPathMetrics(int index, PathMetrics& out) const {
+    const Path& path = *m_paths.at(static_cast<std::size_t>(index));
+    out.index = index;
+    if (path.moqxr != nullptr) {
+        path.moqxr->fillPathMetrics(out);
+    }
+    out.endpoint = path.endpoint.toStdString();
+    out.pulledObjects = path.totals.pulledObjects();
+    out.pulledBytes = path.totals.pulledBytes();
+    const PathQueue::Counters counters = path.queue.counters();
+    out.hasQueue = true;
+    out.queueBytes = counters.queuedBytes;
+    out.droppedObjects = counters.droppedObjects;
+    out.droppedBytes = counters.droppedBytes;
+}
+
+MoqxrPublisher* RedundantPublisher::pathPublisher(int index) const {
+    return m_paths.at(static_cast<std::size_t>(index))->moqxr;
+}
+
 } // namespace moq2ts
