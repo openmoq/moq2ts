@@ -254,6 +254,21 @@ PublishConfig twoRelays() {
 int main() {
     bool ok = true;
 
+    // The relay URLs a publish takes, and those it refuses: endpointError()
+    // applies the publish's own rules.
+    for (const char* usable : {"moqt://a.example:4433", "moqt://a.example:4433/moq-relay", "moqt://[::1]:4433/x",
+                               "https://a.example:443", "http://a.example:80/moq", "a.example:4433", "mock://a",
+                               "moqt://a.example:65535"}) {
+        ok &= expect(moq2ts::endpointError(QString::fromLatin1(usable)).isEmpty(),
+                     std::string("endpoints: usable: ") + usable);
+    }
+    for (const char* unusable : {"moqt://relay", "moqt://relay:", "moqt://:4433/x", "moqt://[]:4433",
+                                 "moqt://a.example:0", "moqt://a.example:65536", "moqt://a.example:abc",
+                                 "moqt://a.example:44x3", "https://a.example", "moqt://a.example:99999999999"}) {
+        ok &= expect(!moq2ts::endpointError(QString::fromLatin1(unusable)).isEmpty(),
+                     std::string("endpoints: refused: ") + unusable);
+    }
+
     // One relay keeps the MoqxrPublisher alone; several need the composite.
     {
         PublishConfig one;
@@ -698,6 +713,18 @@ int main() {
         const QString empty = reloadable.applyEndpoints({});
         ok &= expect(reloadable.pathIds() == std::vector<int>{0} && empty.contains(QStringLiteral("empty")),
                      "runtime: an empty list changes nothing: " + empty.toStdString());
+        // A relay URL that a publish would refuse (no port) leaves every
+        // path as it was: relay b is not removed for it.
+        RedundantPublisher pair([](int) { return std::make_unique<TestPath>(); }, moq2ts::kPathQueueBytes);
+        pair.setReloadable(true);
+        const PublishConfig ab = twoRelays();
+        ok &= expect(pair.connect(ab), "runtime: a reloadable publisher takes two relays");
+        const QString refused = pair.applyEndpoints({ab.moqEndpoints.at(0), QStringLiteral("moqt://relay")});
+        ok &= expect(pair.pathIds() == (std::vector<int>{0, 1}) && refused.contains(QStringLiteral("moqt://relay")) &&
+                         refused.contains(QStringLiteral("stay as they are")),
+                     "runtime: an unusable relay changes nothing: " + refused.toStdString());
+        pair.applyEndpoints(ab.moqEndpoints);
+        ok &= expect(pair.pathIds() == (std::vector<int>{0, 1}), "runtime: the same relays afterwards keep both paths");
         RedundantPublisher fixed([](int) { return std::make_unique<TestPath>(); }, moq2ts::kPathQueueBytes);
         ok &= expect(fixed.connect(twoRelays()), "runtime: fixed publisher connects");
         fixed.applyEndpoints({QStringLiteral("moqt://c.example:4433")});
