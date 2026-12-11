@@ -56,9 +56,11 @@ void handleSignal(int) {
 // SIGHUP with --endpoints-file: reread the file. Polled as g_interrupted is.
 std::atomic<bool> g_reload{false};
 
+#ifdef SIGHUP
 void handleReload(int) {
     g_reload.store(true, std::memory_order_release);
 }
+#endif
 
 void logLine(std::FILE* stream, const char* tag, const QString& message) {
     std::fprintf(stream, "[%s] %s\n", tag, message.toLocal8Bit().constData());
@@ -577,6 +579,12 @@ int main(int argc, char** argv) {
             logLine(stderr, "error", error);
             return 2;
         }
+#ifndef SIGHUP
+        // Windows has no SIGHUP, so nothing could make moq2ts reread the file.
+        logLine(stderr, "error", QStringLiteral("--endpoints-file needs SIGHUP to reload the relays, and this "
+                                                "platform has none. Use --endpoint instead."));
+        return 2;
+#endif
     }
     cfg.moqEndpoint = endpoints.value(0);
     // Several relays get the same Objects (RedundantPublisher), as do those
@@ -987,9 +995,11 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);
     // Without a file, SIGHUP keeps its default action (the process ends).
+#ifdef SIGHUP
     if (!endpointsFile.isEmpty()) {
         std::signal(SIGHUP, handleReload);
     }
+#endif
 
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&]() {
         output->stop();

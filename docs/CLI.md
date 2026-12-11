@@ -128,7 +128,8 @@ Each reload logs one `[conn]` line with the relays added, removed, waiting, and
 restarted. With the file, moq2ts uses the multi-relay paths even for one relay, so the
 `[stats]` and `[final]` lines carry `path=N` lines. While no path is left (every
 relay failed), moq2ts keeps reading its source, so that a relay added later
-gets Objects. Without the file, `SIGHUP` ends the process as before.
+gets Objects. Without the file, `SIGHUP` ends the process as before. On a platform without
+`SIGHUP` (Windows), moq2ts refuses `--endpoints-file` at start.
 
 About once per second, a live source prints a `[stats]` line on stdout with the
 media totals `objects`, `bytes`, and `groups`, and `sent_objects` and
