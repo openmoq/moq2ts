@@ -224,6 +224,14 @@ QString RedundantPublisher::applyEndpoints(const QStringList& requested) {
     if (endpoints.isEmpty() || endpoints.contains(QString())) {
         return QStringLiteral("The endpoint list is empty; the relays stay as they are.");
     }
+    // Every relay is checked before any path changes: a URL that a publish
+    // would refuse leaves all the relays as they are.
+    for (const QString& endpoint : endpoints) {
+        const QString error = endpointError(endpoint);
+        if (!error.isEmpty()) {
+            return QStringLiteral("The relay %1 cannot be used (%2); the relays stay as they are.").arg(endpoint, error);
+        }
+    }
     std::vector<std::shared_ptr<IMoqOutput>> toStop;
     QStringList added;
     QStringList removed;

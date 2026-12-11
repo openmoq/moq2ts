@@ -486,6 +486,14 @@ if(UNIX AND NOT APPLE)
              --endpoint mock://local --namespace a --video none.ts)
     set_tests_properties(moq2ts-cli-endpoints-file-endpoint PROPERTIES
         PASS_REGULAR_EXPRESSION "--endpoint and --endpoints-file cannot be combined")
+    # A relay URL that a publish would refuse (here, no port) makes the file
+    # unusable, as at each reload.
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/endpoints-no-port.txt
+         "moqt://a.example:4433/moq-relay\nmoqt://relay\n")
+    add_test(NAME moq2ts-cli-endpoints-file-no-port COMMAND moq2ts-cli
+             --endpoints-file ${CMAKE_CURRENT_BINARY_DIR}/endpoints-no-port.txt --namespace a --video none.ts)
+    set_tests_properties(moq2ts-cli-endpoints-file-no-port PROPERTIES
+        PASS_REGULAR_EXPRESSION "relay URL that cannot be used: moqt://relay")
 
     # Pure V4L2 mode-selection logic test (no Qt/libav deps).
     add_executable(moq2ts-v4l2-selection-tests

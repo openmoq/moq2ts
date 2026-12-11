@@ -67,7 +67,8 @@ void logLine(std::FILE* stream, const char* tag, const QString& message) {
 
 // The relays of an --endpoints-file: one URL per line; blank lines and lines
 // that start with '#' are skipped. Empty, with error set, when the file cannot
-// be read, lists no relay, or lists one twice.
+// be read, lists no relay, lists one twice, or lists a URL that a publish
+// would refuse.
 QStringList readEndpointsFile(const QString& path, QString* error) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -85,6 +86,14 @@ QStringList readEndpointsFile(const QString& path, QString* error) {
         if (std::none_of(std::begin(kSchemes), std::end(kSchemes),
                          [&line](const char* scheme) { return line.startsWith(QLatin1String(scheme)); })) {
             *error = QStringLiteral("The endpoints file %1 has a line that is not a relay URL: %2").arg(path, line);
+            return {};
+        }
+        // So does a relay URL that the publish would refuse, before any
+        // relay changes.
+        const QString unusable = moq2ts::endpointError(line);
+        if (!unusable.isEmpty()) {
+            *error = QStringLiteral("The endpoints file %1 has a relay URL that cannot be used: %2 (%3).")
+                         .arg(path, line, unusable);
             return {};
         }
         if (endpoints.contains(line)) {
