@@ -518,6 +518,10 @@ if(UNIX AND NOT APPLE AND MOQ2TS_ENABLE_SRT AND MOQ2TS_SRT_USABLE)
     target_include_directories(moq2ts-srt-link-stats-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(moq2ts-srt-link-stats-tests PRIVATE moq2ts-core)
     add_test(NAME moq2ts-srt-link-stats-tests COMMAND moq2ts-srt-link-stats-tests)
+    add_executable(moq2ts-srt-rmem-cap-tests tests/srt_rmem_cap_test.cpp)
+    target_include_directories(moq2ts-srt-rmem-cap-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-srt-rmem-cap-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-srt-rmem-cap-tests COMMAND moq2ts-srt-rmem-cap-tests)
 endif()
 
 # MSFTS catalog test (Qt Core only), and packetizer test on synthetic TS

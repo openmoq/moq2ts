@@ -77,6 +77,12 @@ public:
     /// The link figures as the [srt] line shows them.
     static QString formatLinkStats(const LinkStats& stats);
 
+    // The warning to log when the kernel limit net.core.rmem_max keeps the UDP
+    // receive buffer below the requested udp_rcvbuf_bytes; nothing when the
+    // limit is high enough or unknown (zero or less). Linux doubles the size it
+    // grants, so the socket gets 2 x rmem_max instead of 2 x the request.
+    static std::optional<QString> rmemCapWarning(long long requestedBytes, long long rmemMax);
+
     /// Opens an SRT caller connection to host:port. Blocks until connected or error.
     /// Returns empty string on success, error message on failure.
     static QString connect(const Config& cfg, int& sockOut);

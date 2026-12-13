@@ -183,6 +183,11 @@ only, so a sender whose payloads do not end on a packet boundary still works.
 `latency_ms` sets SRT's retransmit buffer, which absorbs network jitter on the
 ingest side before the publisher ever sees the bytes.
 
+On Linux the kernel caps `udp_rcvbuf_bytes` at `net.core.rmem_max` (212992 by
+default on 64-bit Linux), and the publisher logs a warning when it does. Raise the
+limit with `sysctl -w net.core.rmem_max=16777216` and keep it in a file under
+`/etc/sysctl.d`.
+
 ### Listener mode
 
 To have the encoder push the stream to the publisher, set `"mode": "listener"`.
