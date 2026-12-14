@@ -82,16 +82,25 @@ std::unique_ptr<moq2ts::RedundantPublisher> makeRedundantPublisher(QCoreApplicat
 // Prints "[ready] namespace accepted" on stdout, once per relay, when the relay
 // accepts the namespace, so that a supervisor can tell that publishing has
 // started. A relay that accepts again after a reconnection is not reported
-// again. Called from the poll timer; one relay is path 0 of a single
-// MoqxrPublisher.
+// again. With several relays, it also prints "[conn] path=N up" or
+// "[conn] path=N down" each time a path changes state, so that a supervisor
+// does not wait for the next [stats] line. Called from the poll timer; one
+// relay is path 0 of a single MoqxrPublisher.
 class ReadyReporter {
 public:
-    ReadyReporter(const moq2ts::MoqxrPublisher& publisher, const moq2ts::RedundantPublisher* redundant)
+    ReadyReporter(const moq2ts::MoqxrPublisher& publisher, moq2ts::RedundantPublisher* redundant)
         : m_publisher(publisher),
           m_redundant(redundant),
           m_reported(redundant != nullptr ? static_cast<std::size_t>(redundant->pathCount()) : 1, false) {}
 
     void poll() {
+        for (std::size_t path = 0; m_redundant != nullptr && path < m_reported.size(); ++path) {
+            const std::optional<bool> change = m_redundant->observePathState(static_cast<int>(path));
+            if (change.has_value()) {
+                std::fprintf(stdout, "[conn] path=%zu %s\n", path, *change ? "up" : "down");
+                std::fflush(stdout);
+            }
+        }
         for (std::size_t path = 0; path < m_reported.size(); ++path) {
             if (m_reported[path]) {
                 continue;
@@ -113,7 +122,7 @@ public:
 
 private:
     const moq2ts::MoqxrPublisher& m_publisher;
-    const moq2ts::RedundantPublisher* m_redundant;
+    moq2ts::RedundantPublisher* m_redundant;
     std::vector<bool> m_reported;
 };
 

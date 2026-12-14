@@ -59,6 +59,7 @@ std::unique_ptr<RedundantPublisher::Path> RedundantPublisher::makePath(int index
                          Qt::DirectConnection);
         // A new connection after a lost one goes on at the next Group, from
         // what the queue receives then: what queued up meanwhile is stale.
+        path->moqxr->setLogLabel(QStringLiteral("path=%1: ").arg(index));
         path->moqxr->setConnectionStartHook([raw](int connection) -> std::optional<QByteArray> {
             if (connection == 0) {
                 return std::nullopt;
@@ -287,6 +288,11 @@ bool RedundantPublisher::pathNamespaceAccepted(int index) const {
     return path.moqxr != nullptr && path.moqxr->namespaceAccepted();
 }
 
+std::optional<bool> RedundantPublisher::observePathState(int index) {
+    const bool up = pathNamespaceAccepted(index);
+    return m_paths.at(static_cast<std::size_t>(index))->state.observe(up);
+}
+
 QString RedundantPublisher::statsFields() {
     int64_t objects = -1;
     int64_t bytes = -1;
@@ -337,22 +343,26 @@ QString RedundantPublisher::pathStatsFields(int index) {
         path.totals.observeSent(objects, bytes);
     }
     const PathQueue::Counters counters = path.queue.counters();
-    return QStringLiteral("path=%1 %2 dropped_objects=%3 dropped_bytes=%4 queued_bytes=%5")
+    return QStringLiteral("path=%1 %2 dropped_objects=%3 dropped_bytes=%4 queued_bytes=%5 state=%6 reconnects=%7")
         .arg(index)
         .arg(path.totals.sentFields())
         .arg(counters.droppedObjects)
         .arg(counters.droppedBytes)
-        .arg(counters.queuedBytes);
+        .arg(counters.queuedBytes)
+        .arg(path.state.up() ? "up" : "down")
+        .arg(path.state.reconnects());
 }
 
 QString RedundantPublisher::pathFinalFields(int index) const {
     const Path& path = *m_paths.at(static_cast<std::size_t>(index));
     const PathQueue::Counters counters = path.queue.counters();
-    return QStringLiteral("path=%1 %2 dropped_objects=%3 dropped_bytes=%4")
+    return QStringLiteral("path=%1 %2 dropped_objects=%3 dropped_bytes=%4 state=%5 reconnects=%6")
         .arg(index)
         .arg(path.totals.finalFields())
         .arg(counters.droppedObjects)
-        .arg(counters.droppedBytes);
+        .arg(counters.droppedBytes)
+        .arg(path.state.up() ? "up" : "down")
+        .arg(path.state.reconnects());
 }
 
 } // namespace moq2ts
