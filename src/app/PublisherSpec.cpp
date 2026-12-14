@@ -125,7 +125,8 @@ bool readRelay(const QJsonObject& root, PublishConfig* relay, QString* error) {
         !checkKeys(object, QStringLiteral("relay"),
                    {QStringLiteral("endpoint"), QStringLiteral("namespace"), QStringLiteral("draft"),
                     QStringLiteral("insecure"), QStringLiteral("auth_token"), QStringLiteral("auth_token_file"),
-                    QStringLiteral("auth_token_type"), QStringLiteral("quic_idle_timeout_ms")},
+                    QStringLiteral("auth_token_type"), QStringLiteral("quic_idle_timeout_ms"),
+                    QStringLiteral("cc_algo")},
                    error) ||
         !readEndpoints(object, relay, error) ||
         !readString(object, QStringLiteral("namespace"), QStringLiteral("relay.namespace"), true,
@@ -174,6 +175,14 @@ bool readRelay(const QJsonObject& root, PublishConfig* relay, QString* error) {
                                .arg(kMinQuicIdleTimeoutMs));
     }
     relay->quicIdleTimeoutMs = static_cast<int>(idleTimeoutMs);
+    if (!readString(object, QStringLiteral("cc_algo"), QStringLiteral("relay.cc_algo"), false,
+                    &relay->congestionControl, error)) {
+        return false;
+    }
+    if (!relay->congestionControl.isEmpty() && !congestionControls().contains(relay->congestionControl)) {
+        return fail(error, QStringLiteral("relay.cc_algo: \"%1\" is not one of %2.")
+                               .arg(relay->congestionControl, congestionControls().join(QStringLiteral(", "))));
+    }
     const QJsonValue insecure = object.value(QStringLiteral("insecure"));
     if (!insecure.isUndefined()) {
         if (!insecure.isBool()) {

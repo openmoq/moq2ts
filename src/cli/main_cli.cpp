@@ -457,6 +457,10 @@ int main(int argc, char** argv) {
                             "after a restart, is noticed within it. Below 5000 ms it also shortens each "
                             "connection attempt. 0 keeps the default, 30 s."),
              QStringLiteral("ms"), QStringLiteral("0"));
+    addValue(QStringLiteral("cc-algo"),
+             QStringLiteral("The QUIC congestion controller: %1. Default: newreno.")
+                 .arg(moq2ts::congestionControls().join(QStringLiteral(", "))),
+             QStringLiteral("name"));
     addValue(QStringLiteral("accessible-window"),
              QStringLiteral("Live sources: the window in seconds that the media timeline covers. The catalog declares it as "
                             "accessibleWindowTime and the timeline track keeps the records inside it, so that it stops "
@@ -563,6 +567,14 @@ int main(int argc, char** argv) {
             logLine(stderr, "error", QStringLiteral("--quic-idle-timeout must be 0 or a number of ms from %1 to %2.")
                                          .arg(moq2ts::kMinQuicIdleTimeoutMs)
                                          .arg(moq2ts::kMaxQuicIdleTimeoutMs));
+            return 2;
+        }
+    }
+    if (parser.isSet(QStringLiteral("cc-algo"))) {
+        cfg.congestionControl = parser.value(QStringLiteral("cc-algo"));
+        if (!moq2ts::congestionControls().contains(cfg.congestionControl)) {
+            logLine(stderr, "error", QStringLiteral("--cc-algo must be one of %1.")
+                                         .arg(moq2ts::congestionControls().join(QStringLiteral(", "))));
             return 2;
         }
     }
