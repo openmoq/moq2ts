@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <limits.h>
@@ -56,6 +57,19 @@ void applyOptions(SRTSOCKET sock, const SrtSource::Config& cfg) {
     if (cfg.udpRcvBufBytes > 0) {
         int udpRcvBuf = cfg.udpRcvBufBytes;
         srt_setsockflag(sock, SRTO_UDP_RCVBUF, &udpRcvBuf, sizeof(udpRcvBuf));
+#ifdef __linux__
+        // The kernel silently caps the request at net.core.rmem_max, so say so
+        // when the limit is lower. The check only warns: if the limit cannot be
+        // read, nothing is logged and the socket setup goes on.
+        long long rmemMax = 0;
+        if (std::FILE* f = std::fopen("/proc/sys/net/core/rmem_max", "r")) {
+            if (std::fscanf(f, "%lld", &rmemMax) != 1) rmemMax = 0;
+            std::fclose(f);
+        }
+        if (const auto warning = SrtSource::rmemCapWarning(udpRcvBuf, rmemMax)) {
+            qWarning().noquote() << "[SRT]" << *warning;
+        }
+#endif
     }
     int no = 0;
     srt_setsockflag(sock, SRTO_SNDSYN, &no, sizeof(no)); // non-blocking send (unused but safe)
@@ -142,6 +156,16 @@ QString SrtSource::formatLinkStats(const LinkStats& stats) {
         .arg(stats.retransmitted)
         .arg(stats.dropped)
         .arg(stats.bufferMs);
+}
+
+std::optional<QString> SrtSource::rmemCapWarning(long long requestedBytes, long long rmemMax) {
+    if (requestedBytes <= 0 || rmemMax <= 0 || rmemMax >= requestedBytes) return std::nullopt;
+    return QStringLiteral("net.core.rmem_max=%1 caps udp_rcvbuf_bytes=%2: the UDP receive buffer "
+                          "gets %3 bytes instead of %4; raise net.core.rmem_max")
+        .arg(rmemMax)
+        .arg(requestedBytes)
+        .arg(2 * rmemMax)
+        .arg(2 * requestedBytes);
 }
 
 void SrtSource::receiveLoop(int sock, int pipeFd, std::atomic<bool>& stopRequested,
