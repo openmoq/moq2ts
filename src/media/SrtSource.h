@@ -52,8 +52,19 @@ public:
         std::int64_t bufferMs = 0;       // media held in the receive buffer
     };
 
+    /// The packet counts of every connection so far: those of the ended
+    /// connections plus the latest reading of the current one. They only go
+    /// up, as a monitoring counter must.
+    struct LinkTotals {
+        std::int64_t received = 0;
+        std::int64_t lost = 0;
+        std::int64_t retransmitted = 0;
+        std::int64_t dropped = 0;
+    };
+
     /// The latest LinkStats: the receive loop stores them once per second and
-    /// clears them when its connection ends, and any thread reads them.
+    /// clears them when its connection ends, and any thread reads them. The
+    /// receive loop also adds the bytes its ring discarded.
     class LinkStatsSnapshot {
     public:
         void store(const LinkStats& stats) {
@@ -64,14 +75,38 @@ public:
             std::lock_guard<std::mutex> lock(m_mutex);
             return m_stats;
         }
+        /// The connection ended: its last reading joins the totals of the
+        /// ended connections, since libsrt starts the next one at 0.
         void clear() {
             std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stats) {
+                m_ended.received += m_stats->received;
+                m_ended.lost += m_stats->lost;
+                m_ended.retransmitted += m_stats->retransmitted;
+                m_ended.dropped += m_stats->dropped;
+            }
             m_stats.reset();
         }
+        LinkTotals totals() const {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            LinkTotals totals = m_ended;
+            if (m_stats) {
+                totals.received += m_stats->received;
+                totals.lost += m_stats->lost;
+                totals.retransmitted += m_stats->retransmitted;
+                totals.dropped += m_stats->dropped;
+            }
+            return totals;
+        }
+        /// TS bytes the receive ring discarded because the reader fell behind.
+        void addRingDropped(std::uint64_t bytes) { m_ringDropped.fetch_add(bytes, std::memory_order_relaxed); }
+        std::uint64_t ringDroppedBytes() const { return m_ringDropped.load(std::memory_order_relaxed); }
 
     private:
         mutable std::mutex m_mutex;
         std::optional<LinkStats> m_stats;
+        LinkTotals m_ended;
+        std::atomic<std::uint64_t> m_ringDropped{0};
     };
 
     /// The link figures as the [srt] line shows them.

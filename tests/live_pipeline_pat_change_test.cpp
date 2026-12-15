@@ -207,12 +207,20 @@ int trackCount(const QByteArray& catalog) {
     return count;
 }
 
+// What LivePipeline::stats reported, in order: the media Objects and bytes.
+struct StatsReading {
+    std::int64_t objects = 0;
+    std::int64_t bytes = 0;
+};
+
 // Runs an unmodified live publish of data through a FIFO. With a pace, the
-// writer sends paceBytes at a time, pace apart.
+// writer sends paceBytes at a time, pace apart. statsOut, if given, receives
+// every stats() reading.
 std::vector<Session> publish(const QString& fifo, const QByteArray& data,
                              const std::function<void(PublishConfig&)>& adjust = {},
                              qsizetype paceBytes = 0, std::chrono::milliseconds pace = {},
-                             std::function<void()> onFirstMedia = {}) {
+                             std::function<void()> onFirstMedia = {},
+                             std::vector<StatsReading>* statsOut = nullptr) {
     ::mkfifo(fifo.toLocal8Bit().constData(), 0600);
     std::thread writer([&] {
         const int fd = openWriter(fifo);
@@ -238,6 +246,15 @@ std::vector<Session> publish(const QString& fifo, const QByteArray& data,
     }
     publisher.connect(cfg);
     moq2ts::LivePipeline pipeline;
+    std::mutex statsMutex;
+    if (statsOut != nullptr) {
+        QObject::connect(&pipeline, &moq2ts::LivePipeline::stats, &pipeline,
+                         [&](int64_t objects, int64_t bytes, int64_t) {
+                             std::lock_guard<std::mutex> lock(statsMutex);
+                             statsOut->push_back({objects, bytes});
+                         },
+                         Qt::DirectConnection);
+    }
     pipeline.start(cfg, &publisher);
     const auto deadline = std::chrono::steady_clock::now() + kWait;
     while (pipeline.running() && std::chrono::steady_clock::now() < deadline) {
@@ -273,6 +290,32 @@ int main() {
             ok &= expect(trackCount(sessions[1].catalog) == 1 && mediaTrack(sessions[1].catalog, "program-1").isEmpty(),
                          "renumber: the old track is gone from the new catalog");
             ok &= expect(sessions[1].mediaObjects > 0, "renumber: second session publishes");
+        }
+    }
+
+    // stats() counts up across the sessions: the second session goes on from
+    // the totals of the first instead of starting again at 0, so that
+    // moq_publisher_media_objects_total and _bytes_total never go down.
+    {
+        std::vector<StatsReading> readings;
+        const QByteArray data = rounds({one}, 0, 40) + rounds({two}, 40, 40);
+        const std::vector<Session> sessions = publish(dir.filePath("totals.fifo"), data, {}, 0,
+                                                      std::chrono::milliseconds(0), {}, &readings);
+        if (expect(sessions.size() == 2, "totals: two sessions") && expect(!readings.empty(), "totals: readings")) {
+            bool rising = true;
+            for (std::size_t i = 1; i < readings.size(); ++i) {
+                rising &= readings[i].objects == readings[i - 1].objects + 1 &&
+                          readings[i].bytes > readings[i - 1].bytes;
+            }
+            ok &= expect(rising, "totals: every reading is one Object more than the one before");
+            const std::int64_t mediaObjects = sessions[0].mediaObjects + sessions[1].mediaObjects;
+            const std::int64_t mediaBytes = sessions[0].mediaBytes + sessions[1].mediaBytes;
+            ok &= expect(readings.back().objects == mediaObjects,
+                         "totals: the last reading counts both sessions' media Objects, " +
+                             std::to_string(readings.back().objects) + " vs " + std::to_string(mediaObjects));
+            ok &= expect(readings.back().bytes == mediaBytes,
+                         "totals: the last reading counts both sessions' media bytes, " +
+                             std::to_string(readings.back().bytes) + " vs " + std::to_string(mediaBytes));
         }
     }
 

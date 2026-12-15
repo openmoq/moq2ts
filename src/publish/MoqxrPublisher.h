@@ -5,13 +5,18 @@
 #include <QObject>
 #include <QStringList>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <string>
+#include <vector>
 
+#include "../app/MetricsSnapshot.h"
 #include "../app/PublishConfig.h"
 #include "ReconnectPolicy.h"
 
@@ -172,6 +177,30 @@ public:
     bool namespaceAccepted() const;
     bool connected() const override;
 
+    // The figures of /metrics for this publisher's relay: sent counts,
+    // namespace state, reconnects and failures, the session state, and what
+    // the moqxr built against reports beyond that (per-track counts, QUIC
+    // path, subscriptions, relay refusals), summed over every connection of
+    // the run. Leaves index, pulled counts and the queue fields alone.
+    // Thread-safe.
+    void fillPathMetrics(PathMetrics& out) const;
+    // Reads the current connection once for what /metrics cannot read after
+    // the connection has ended: its QUIC packet counts, and whether the relay
+    // accepted the namespace after a reconnection. The CLI calls it every
+    // 200 ms while the endpoint is on, and each fillPathMetrics() reads too,
+    // so a connection loses at most its last 200 ms of packets. Thread-safe.
+    void sample() const;
+    // The sessions the relay accepted after a session it had accepted was
+    // lost (moq_publisher_reconnects_total), as of the last sample() or
+    // fillPathMetrics(). A new publish after a PAT change is not one.
+    std::uint64_t reconnects() const { return m_reconnects.load(std::memory_order_relaxed); }
+
+    // The version of the moqxr SDK built against, empty without one.
+    static std::string sdkVersion();
+    // Which /metrics figures the moqxr SDK built against can report.
+    static bool sdkReportsTrackStats();
+    static bool sdkReportsPathQuality();
+
     // Called at the start of each connection of a live publish to a relay,
     // with its index from 0 in that publish, before the catalog goes out. A
     // RedundantPublisher drops there what the path can no longer send in
@@ -220,11 +249,17 @@ public:
 signals:
     void connectionStateChanged(bool connected, const QString& message);
     // Each Object handed to moqxr, with the running totals: what was
-    // pulled, which moqxr may drop while nobody subscribes.
+    // pulled, which moqxr may drop while nobody subscribes. The totals add
+    // up across connections and across publishes (a PAT change starts a new
+    // one), so they never go down.
     void framePublished(const QString& track, int64_t bytes, int64_t objects);
     // The first Object of a new Group of a media track was handed to moqxr,
     // with the Group ID it has on the wire. Not for the catalog or timelines.
     void groupOpened(const QString& track, qulonglong groupId);
+    // A publish starts with these tracks (the media track and its side
+    // tracks), which take the place of those of the publish before it: a
+    // PAT change ends a publish and starts one with new tracks.
+    void tracksStarted(const QStringList& tracks);
     // What moqxr wrote, from its statistics, once a publish ends without an
     // error. Not emitted after a failed publish: moqxr then keeps no count.
     void sentTotals(int64_t objects, int64_t bytes);
@@ -254,8 +289,57 @@ private:
     // What the connections that ended sent, summed. Guarded by m_mutex.
     int64_t m_sentEndedObjects = 0;
     int64_t m_sentEndedBytes = 0;
+    // What the publishes that ended pulled, summed, which the next publish
+    // goes on from (framePublished). Only the publish thread touches them,
+    // one publish at a time.
+    int64_t m_pulledEndedObjects = 0;
+    int64_t m_pulledEndedBytes = 0;
+
+    // For /metrics. Written by the publish thread, except m_reconnects:
+    // sample() counts a reconnection once the relay accepts its namespace.
+    mutable std::atomic<std::uint64_t> m_reconnects{0};
+    std::array<std::atomic<std::uint64_t>, kSessionFailureKinds.size()> m_failures{};
+    std::atomic<bool> m_reconnecting{false};
+    std::atomic<bool> m_mockPublishing{false};
+    void countFailure(std::size_t kind) { m_failures[kind].fetch_add(1, std::memory_order_relaxed); }
+    // A reconnection starts: the next connection the relay accepts counts.
+    void markReconnectPending();
+    // What the moqxr Publishers of the connections that ended reported per
+    // track and of the relay's answers, summed. Guarded by m_mutex.
+    std::map<std::string, TrackSentMetrics> m_tracksEnded;
+    std::map<std::pair<std::string, std::string>, std::uint64_t> m_rejectionsEnded;
+    std::uint64_t m_goawayEnded = 0;
+    // The QUIC packet counts, which restart with each connection. Guarded
+    // by m_mutex; advanced by each sample(). m_quicObserved: a connection has
+    // reported them, so the totals are exported between connections too.
+    mutable ResettableCounter m_quicSent;
+    mutable ResettableCounter m_quicLost;
+    mutable bool m_quicObserved = false;
+    // Which connection is which, for m_reconnects. Guarded by m_mutex.
+    // m_connectionSerial numbers m_activePublisher, from 1;
+    // m_acceptedConnection is the last one seen with its namespace accepted
+    // (0: none yet); m_reconnectPending says that a reconnection started
+    // after it and no connection since has been seen accepted.
+    std::uint64_t m_connectionSerial = 0;
+    mutable std::uint64_t m_acceptedConnection = 0;
+    mutable bool m_reconnectPending = false;
+    // Adds the final statistics of a connection's moqxr Publisher to the
+    // above. Called with m_mutex held.
+    template <typename Stats>
+    void foldEndedSdkStats(const Stats& stats);
 #ifdef MOQ2TS_HAS_MOQXR
     std::shared_ptr<openmoq::publisher::Publisher> m_activePublisher;
+    // Records one reading (live) of publisher, if it is still the current
+    // connection: the QUIC packet counts and an accepted reconnection. Takes
+    // m_mutex.
+    template <typename Stats>
+    void observeConnection(const std::shared_ptr<openmoq::publisher::Publisher>& publisher, const Stats& live) const;
+    // The part of fillPathMetrics() that moqxr reports: a template on its
+    // PublisherStats, so that the if constexpr branches for the figures an
+    // older SDK lacks are discarded, not compiled. Returns whether a moqxr
+    // Publisher holds a session.
+    template <typename Stats>
+    bool fillSdkPathMetrics(PathMetrics& out, bool running) const;
 #endif
 };
 
