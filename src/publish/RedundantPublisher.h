@@ -83,7 +83,9 @@ public:
     // path whose output is not a MoqxrPublisher.
     bool pathNamespaceAccepted(int path) const;
     // Reads whether path index is up (its relay has accepted the namespace in
-    // the current session) and returns the new state when it changed. Called
+    // the current session) and returns the new state when it changed. Also
+    // samples the path's MoqxrPublisher, which counts its reconnections, so
+    // that the lines below have them with the metrics endpoint off. Called
     // from the CLI's poll timer, on the thread that prints the lines below.
     std::optional<bool> observePathState(int path);
     // "path=N sent_objects=… sent_bytes=… dropped_objects=… dropped_bytes=…
@@ -130,7 +132,9 @@ private:
         PathQueue queue;
         // What the path pulled and what moqxr sent, from its signals.
         PublishTotals totals;
-        // Up or down, and the reconnections, from observePathState().
+        // Up or down, from observePathState(). The reconnections in the
+        // lines are moqxr->reconnects(), as in /metrics; state's own count
+        // only stands in for a path whose output is not a MoqxrPublisher.
         PathState state;
         // The path's publish of the current call has ended, and how.
         std::atomic<bool> done{false};

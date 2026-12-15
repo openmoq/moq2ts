@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "MetricsSnapshot.h"
 #include "PublishConfig.h"
@@ -50,6 +51,16 @@ public:
     // Thread-safe recorders, public for tests.
     void recordPulled(const QString& track, std::int64_t totalBytes, std::int64_t totalObjects);
     void recordGroupOpened(const QString& track);
+    // A publish started with these tracks: the pulled time of any other track
+    // is dropped, so that a track a PAT change retired does not look stalled.
+    void retainTracks(const QStringList& tracks);
+
+    // Raises the counters of paths to the highest value returned before
+    // (exported, per path index, which it then updates), so that a reading
+    // taken while a connection's counts move to the totals, as during
+    // stop(), never goes down. A track or a refusal missing from the reading
+    // keeps its series. collect() calls it; public for tests.
+    static void keepCountersRising(std::vector<PathMetrics>& paths, std::map<int, PathMetrics>& exported);
 
     // "mock", "webtransport" or "raw_quic", from the endpoint's scheme.
     static std::string transportName(const QString& endpoint);
@@ -70,6 +81,8 @@ private:
     mutable std::mutex m_mutex;
     std::map<std::string, std::uint64_t> m_groups;
     std::map<std::string, double> m_lastPulled;
+    // The counters collect() returned, per path index. Guarded by m_mutex.
+    mutable std::map<int, PathMetrics> m_exported;
     std::atomic<std::int64_t> m_pulledObjects{0};
     std::atomic<std::int64_t> m_pulledBytes{0};
     std::atomic<bool> m_hasMedia{false};

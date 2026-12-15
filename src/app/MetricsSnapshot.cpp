@@ -2,6 +2,7 @@
 
 #include "PrometheusWriter.h"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace moq2ts {
@@ -61,6 +62,26 @@ std::string safeName(std::string_view bytes) {
     std::string out;
     out.reserve(bytes.size());
     appendSafe(out, bytes);
+    return out;
+}
+
+std::string endpointLabel(std::string_view endpoint) {
+    constexpr std::string_view kSpace = " \t\r\n";
+    const std::size_t first = endpoint.find_first_not_of(kSpace);
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    endpoint = endpoint.substr(first, endpoint.find_last_not_of(kSpace) - first + 1);
+    endpoint = endpoint.substr(0, endpoint.find_first_of("?#"));
+    // The authority runs from after "scheme://" (or the start) to the next '/'.
+    const std::size_t scheme = endpoint.find("://");
+    const std::size_t authorityStart = scheme == std::string_view::npos ? 0 : scheme + 3;
+    const std::size_t authorityEnd = std::min(endpoint.find('/', authorityStart), endpoint.size());
+    const std::string_view authority = endpoint.substr(authorityStart, authorityEnd - authorityStart);
+    const std::size_t at = authority.rfind('@');
+    std::string out(endpoint.substr(0, authorityStart));
+    out += at == std::string_view::npos ? authority : authority.substr(at + 1);
+    out += endpoint.substr(authorityEnd);
     return out;
 }
 
@@ -131,7 +152,7 @@ std::string renderPrometheusMetrics(const MetricsInputs& in, bool omitMetadata) 
 
     w.family("moq_publisher_relay_info", "gauge", "The relay endpoint of each path; always 1.");
     for (const PathMetrics& path : in.paths) {
-        w.sample("moq_publisher_relay_info", L{{"path", pathLabel(path)}, {"endpoint", path.endpoint}}, 1);
+        w.sample("moq_publisher_relay_info", L{{"path", pathLabel(path)}, {"endpoint", endpointLabel(path.endpoint)}}, 1);
     }
 
     w.family("moq_publisher_start_time_seconds", "gauge", "Unix time the publisher process started.");

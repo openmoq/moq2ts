@@ -11,6 +11,8 @@
 #include <QUrl>
 #include <QUrlQuery>
 
+#include <algorithm>
+
 namespace moq2ts {
 
 namespace {
@@ -21,6 +23,7 @@ const char* reasonPhrase(int status) {
     case 400: return "Bad Request";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
+    case 421: return "Misdirected Request";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
     default: return "Error";
@@ -47,7 +50,28 @@ MetricsServer::MetricsServer(Handlers handlers, QObject* parent)
 MetricsServer::~MetricsServer() = default;
 
 bool MetricsServer::listen(const QHostAddress& address, quint16 port) {
+    m_address = address;
+    m_loopback = address.isLoopback();
     return m_server->listen(address, port);
+}
+
+bool MetricsServer::hostAllowed(const QByteArray& host) const {
+    if (!m_loopback || host.isEmpty()) {
+        return true;  // HTTP/1.0 may leave Host out; a browser never does
+    }
+    // The host without its port: "[::1]:9464" -> "::1", "localhost:9464" -> "localhost".
+    QByteArray name = host;
+    if (name.startsWith('[')) {
+        const int close = name.indexOf(']');
+        name = close > 0 ? name.mid(1, close - 1) : QByteArray();
+    } else if (name.count(':') == 1) {
+        name = name.left(name.indexOf(':'));
+    }
+    if (name.compare("localhost", Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    const QHostAddress address(QString::fromLatin1(name));
+    return !address.isNull() && (address.isLoopback() || address.isEqual(m_address));
 }
 
 quint16 MetricsServer::port() const {
@@ -59,11 +83,27 @@ QString MetricsServer::errorString() const {
 }
 
 MetricsServer::Response MetricsServer::respond(const QByteArray& requestHead) const {
-    const int lineEnd = requestHead.indexOf("\r\n");
-    const QByteArray requestLine = lineEnd >= 0 ? requestHead.left(lineEnd) : requestHead;
-    const QList<QByteArray> parts = requestLine.split(' ');
+    // Lines end with CRLF, or with a bare LF, which RFC 9112 2.2 allows.
+    QList<QByteArray> lines = requestHead.split('\n');
+    for (QByteArray& line : lines) {
+        if (line.endsWith('\r')) {
+            line.chop(1);
+        }
+    }
+    const QList<QByteArray> parts = lines.value(0).split(' ');
     if (parts.size() != 3 || !parts[2].startsWith("HTTP/1.")) {
         return textError(400, "bad request");
+    }
+    QByteArray host;
+    for (qsizetype i = 1; i < lines.size(); ++i) {
+        const int colon = lines[i].indexOf(':');
+        if (colon > 0 && lines[i].left(colon).trimmed().compare("host", Qt::CaseInsensitive) == 0) {
+            host = lines[i].mid(colon + 1).trimmed();
+            break;
+        }
+    }
+    if (!hostAllowed(host)) {
+        return textError(421, "misdirected request");
     }
     const QUrl url(QString::fromLatin1(parts[1]));
     if (!url.isValid() || !parts[1].startsWith('/')) {
@@ -86,6 +126,13 @@ MetricsServer::Response MetricsServer::respond(const QByteArray& requestHead) co
 void MetricsServer::onNewConnection() {
     while (QTcpSocket* socket = m_server->nextPendingConnection()) {
         socket->setParent(this);
+        if (m_openConnections >= kMaxConnections) {
+            socket->abort();
+            socket->deleteLater();
+            continue;
+        }
+        ++m_openConnections;
+        QObject::connect(socket, &QObject::destroyed, this, [this] { --m_openConnections; });
         QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
         QObject::connect(socket, &QTcpSocket::readyRead, this, [this, socket] { onReadyRead(socket); });
         // A client that does not send its request in time is dropped.
@@ -109,7 +156,11 @@ void MetricsServer::onReadyRead(QTcpSocket* socket) {
     }
     QByteArray buffer = socket->property("request").toByteArray();
     buffer += socket->read(kMaxRequestBytes + 1 - buffer.size());
-    const int headEnd = buffer.indexOf("\r\n\r\n");
+    // The head ends at a blank line: CRLF CRLF, or LF LF from a client that
+    // ends its lines with a bare LF.
+    const int crlfEnd = buffer.indexOf("\r\n\r\n");
+    const int lfEnd = buffer.indexOf("\n\n");
+    const int headEnd = crlfEnd < 0 ? lfEnd : lfEnd < 0 ? crlfEnd : std::min(crlfEnd, lfEnd);
     if (headEnd < 0) {
         if (buffer.size() > kMaxRequestBytes) {
             socket->setProperty("answered", true);

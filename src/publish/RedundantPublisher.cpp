@@ -289,9 +289,23 @@ bool RedundantPublisher::pathNamespaceAccepted(int index) const {
 }
 
 std::optional<bool> RedundantPublisher::observePathState(int index) {
+    Path& path = *m_paths.at(static_cast<std::size_t>(index));
+    if (path.moqxr != nullptr) {
+        path.moqxr->sample();
+    }
     const bool up = pathNamespaceAccepted(index);
-    return m_paths.at(static_cast<std::size_t>(index))->state.observe(up);
+    return path.state.observe(up);
 }
+
+namespace {
+
+// The reconnections of a path for its [stats] and [final] lines: those of
+// its MoqxrPublisher, the same count as moq_publisher_reconnects_total.
+std::uint64_t pathReconnects(const MoqxrPublisher* moqxr, const PathState& state) {
+    return moqxr != nullptr ? moqxr->reconnects() : static_cast<std::uint64_t>(state.reconnects());
+}
+
+} // namespace
 
 QString RedundantPublisher::statsFields() {
     int64_t objects = -1;
@@ -350,7 +364,7 @@ QString RedundantPublisher::pathStatsFields(int index) {
         .arg(counters.droppedBytes)
         .arg(counters.queuedBytes)
         .arg(path.state.up() ? "up" : "down")
-        .arg(path.state.reconnects());
+        .arg(pathReconnects(path.moqxr, path.state));
 }
 
 QString RedundantPublisher::pathFinalFields(int index) const {
@@ -362,7 +376,7 @@ QString RedundantPublisher::pathFinalFields(int index) const {
         .arg(counters.droppedObjects)
         .arg(counters.droppedBytes)
         .arg(path.state.up() ? "up" : "down")
-        .arg(path.state.reconnects());
+        .arg(pathReconnects(path.moqxr, path.state));
 }
 
 void RedundantPublisher::fillPathMetrics(int index, PathMetrics& out) const {

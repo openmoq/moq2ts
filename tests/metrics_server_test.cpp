@@ -1,8 +1,9 @@
 // The /metrics HTTP endpoint over a real loopback socket: GET /metrics gives
 // 200 with the Prometheus content type, omit_metadata reaches the handler,
 // /info returns JSON, another path gives 404, another method 405, a malformed
-// request 400, an oversized one 431, a client that never finishes its request
-// is dropped, and a port in use cannot be opened.
+// request 400, a foreign Host 421, an oversized one 431, a client that never
+// finishes its request is dropped, connections above the limit are closed,
+// and a port in use cannot be opened.
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -13,7 +14,9 @@
 #include <QTimer>
 
 #include <cstdio>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "app/MetricsServer.h"
 #include "app/MetricsSnapshot.h"
@@ -104,7 +107,7 @@ int main(int argc, char** argv) {
     const quint16 port = server.port();
     expect(port != 0, "a port was picked");
 
-    QByteArray answer = exchange(port, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n");
+    QByteArray answer = exchange(port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) + "\r\n\r\n");
     expect(status(answer) == 200, "GET /metrics gives 200");
     expect(header(answer, "Content-Type") == moq2ts::kPrometheusContentType,
            "the Prometheus content type, got " + header(answer, "Content-Type").toStdString());
@@ -136,6 +139,55 @@ int main(int argc, char** argv) {
     expect(status(exchange(port, "garbage\r\n\r\n")) == 400, "a malformed request gives 400");
     expect(status(exchange(port, "GET /metrics FTP/1.0\r\n\r\n")) == 400, "another protocol gives 400");
     expect(scrapes == before, "refused requests never reach the handler");
+
+    // Bare LF line ends (RFC 9112 2.2 lets a server accept them).
+    answer = exchange(port, "GET /metrics HTTP/1.1\nHost: localhost\n\n");
+    expect(status(answer) == 200, "a request ending in a bare \\n\\n is answered");
+
+    // On a loopback address, only a loopback or localhost Host is served:
+    // a page whose host name points at 127.0.0.1 (DNS rebinding) is not.
+    const QByteArray portText = QByteArray::number(port);
+    expect(status(exchange(port, "GET /metrics HTTP/1.1\r\nHost: evil.example:" + portText + "\r\n\r\n")) == 421,
+           "a foreign Host gives 421");
+    expect(status(exchange(port, "GET /info HTTP/1.1\r\nhost: rebind.example\r\n\r\n")) == 421,
+           "a foreign Host gives 421 on /info too, whatever the header's case");
+    expect(status(exchange(port, "GET /metrics HTTP/1.1\r\nHost: LOCALHOST:" + portText + "\r\n\r\n")) == 200,
+           "localhost with a port");
+    expect(status(exchange(port, "GET /metrics HTTP/1.1\r\nHost: [::1]:" + portText + "\r\n\r\n")) == 200,
+           "the IPv6 loopback");
+    expect(status(exchange(port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.2\r\n\r\n")) == 200,
+           "any 127/8 address");
+    expect(status(exchange(port, "GET /metrics HTTP/1.0\r\n\r\n")) == 200, "no Host (HTTP/1.0)");
+
+    // At most kMaxConnections open at once: the ones above it are closed at
+    // once, and the server answers again once the idle ones are gone.
+    {
+        constexpr int kExtra = 8;
+        std::vector<std::unique_ptr<QTcpSocket>> idle;
+        int closedByServer = 0;
+        for (int i = 0; i < moq2ts::MetricsServer::kMaxConnections + kExtra; ++i) {
+            auto socket = std::make_unique<QTcpSocket>();
+            QObject::connect(socket.get(), &QTcpSocket::disconnected, [&closedByServer] { ++closedByServer; });
+            socket->connectToHost(QHostAddress::LocalHost, port);
+            idle.push_back(std::move(socket));
+        }
+        QElapsedTimer wait;
+        wait.start();
+        while (closedByServer < kExtra && wait.elapsed() < 3000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        }
+        expect(closedByServer == kExtra,
+               "the connections above the limit are closed, got " + std::to_string(closedByServer));
+        expect(server.openConnections() == moq2ts::MetricsServer::kMaxConnections,
+               "the limit is held, got " + std::to_string(server.openConnections()));
+        idle.clear();
+        wait.restart();
+        while (server.openConnections() > 0 && wait.elapsed() < 3000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        }
+        expect(server.openConnections() == 0, "closed connections are counted out");
+        expect(status(exchange(port, "GET /metrics HTTP/1.1\r\n\r\n")) == 200, "serving again after the flood");
+    }
 
     // Over 8 KiB without the end of the head.
     expect(status(exchange(port, "GET /metrics HTTP/1.1\r\nX-Pad: " + QByteArray(9000, 'a'))) == 431,

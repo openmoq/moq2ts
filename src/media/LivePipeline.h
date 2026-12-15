@@ -45,8 +45,13 @@ struct TimelineHistory {
 //
 // Sharing ownership means the state simply outlives whichever side finishes last.
 struct PublishState {
+    // The Objects and bytes of this session; the pacing clock counts them.
     std::int64_t objects = 0;
     std::int64_t bytes = 0;
+    // Those of the sessions before it (a PAT change starts a new one), so
+    // that stats() keeps counting up across sessions.
+    std::int64_t objectsBefore = 0;
+    std::int64_t bytesBefore = 0;
     TimelineHistory timeline;
     std::int64_t pacingStartUs = -1;
     // --paced follows the PCR of the source once it has shown one; before that
@@ -108,6 +113,8 @@ public:
 signals:
     void status(const QString& message);
     void error(const QString& message);
+    // The media Objects and bytes produced so far, all sessions of the
+    // pipeline together, and the number of the current Group plus one.
     void stats(int64_t packets, int64_t bytes, int64_t groups);
     void previewVideoFrame(const QImage& image);
     void previewAudioLevels(double left, double right);

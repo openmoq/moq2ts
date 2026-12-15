@@ -190,6 +190,10 @@ public:
     // 200 ms while the endpoint is on, and each fillPathMetrics() reads too,
     // so a connection loses at most its last 200 ms of packets. Thread-safe.
     void sample() const;
+    // The sessions the relay accepted after a session it had accepted was
+    // lost (moq_publisher_reconnects_total), as of the last sample() or
+    // fillPathMetrics(). A new publish after a PAT change is not one.
+    std::uint64_t reconnects() const { return m_reconnects.load(std::memory_order_relaxed); }
 
     // The version of the moqxr SDK built against, empty without one.
     static std::string sdkVersion();
@@ -245,11 +249,17 @@ public:
 signals:
     void connectionStateChanged(bool connected, const QString& message);
     // Each Object handed to moqxr, with the running totals: what was
-    // pulled, which moqxr may drop while nobody subscribes.
+    // pulled, which moqxr may drop while nobody subscribes. The totals add
+    // up across connections and across publishes (a PAT change starts a new
+    // one), so they never go down.
     void framePublished(const QString& track, int64_t bytes, int64_t objects);
     // The first Object of a new Group of a media track was handed to moqxr,
     // with the Group ID it has on the wire. Not for the catalog or timelines.
     void groupOpened(const QString& track, qulonglong groupId);
+    // A publish starts with these tracks (the media track and its side
+    // tracks), which take the place of those of the publish before it: a
+    // PAT change ends a publish and starts one with new tracks.
+    void tracksStarted(const QStringList& tracks);
     // What moqxr wrote, from its statistics, once a publish ends without an
     // error. Not emitted after a failed publish: moqxr then keeps no count.
     void sentTotals(int64_t objects, int64_t bytes);
@@ -279,6 +289,11 @@ private:
     // What the connections that ended sent, summed. Guarded by m_mutex.
     int64_t m_sentEndedObjects = 0;
     int64_t m_sentEndedBytes = 0;
+    // What the publishes that ended pulled, summed, which the next publish
+    // goes on from (framePublished). Only the publish thread touches them,
+    // one publish at a time.
+    int64_t m_pulledEndedObjects = 0;
+    int64_t m_pulledEndedBytes = 0;
 
     // For /metrics. Written by the publish thread, except m_reconnects:
     // sample() counts a reconnection once the relay accepts its namespace.

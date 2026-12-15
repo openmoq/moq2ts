@@ -387,6 +387,9 @@ void LivePipeline::runLoop() {
     // carry the generation, so that the new one is not the old one under another
     // program number.
     std::shared_ptr<M2tsPacketizer> previousPacketizer;
+    // What the sessions before the current one produced, for stats().
+    std::int64_t objectsBefore = 0;
+    std::int64_t bytesBefore = 0;
     for (int generation = 1;; ++generation) {
         // Heap-allocated and shared with the nextObject lambda below, NOT a stack local.
         // See the comment on PublishState in LivePipeline.h: the lambda outlives this
@@ -502,6 +505,8 @@ void LivePipeline::runLoop() {
         auto st = std::make_shared<PublishState>();
         st->packetizer = packetizerPtr;
         st->catalog = catalogSpec;
+        st->objectsBefore = objectsBefore;
+        st->bytesBefore = bytesBefore;
 
         auto nextObject = [this, st, packetsPerObject, trackName, timelineTrackName, liveStream]() -> std::optional<PublishedObject> {
             if (!m_running.load(std::memory_order_acquire)) {
@@ -569,7 +574,8 @@ void LivePipeline::runLoop() {
             }
             ++st->objects;
             st->bytes += published.payload.size();
-            emit stats(st->objects, st->bytes, static_cast<int64_t>(published.groupId + 1));
+            emit stats(st->objectsBefore + st->objects, st->bytesBefore + st->bytes,
+                       static_cast<int64_t>(published.groupId + 1));
 
             // Pace file-source publishing at media-time rate so data isn't dumped
             // at wire speed before subscribers can connect.
@@ -611,6 +617,9 @@ void LivePipeline::runLoop() {
                                                                catalog, std::move(nextObject), m_running);
         if (published && st->restart && m_running.load(std::memory_order_acquire)) {
             previousPacketizer = st->packetizer;
+            // The session has returned: nothing adds to its counts any more.
+            objectsBefore += st->objects;
+            bytesBefore += st->bytes;
             emit status(QStringLiteral("Publishing again with a new track for the changed source PAT."));
             continue;
         }

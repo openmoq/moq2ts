@@ -28,6 +28,11 @@ std::string safeName(std::string_view bytes);
 // joined with '-'. "live/ch1" -> "live-ch1".
 std::string safeNamespace(std::string_view trackNamespace);
 
+// The relay endpoint as /metrics shows it: without the query, the fragment
+// and any user:password@, which may carry a token or a password.
+// "moqt://user:pw@relay:4443/moq?token=x" -> "moqt://relay:4443/moq".
+std::string endpointLabel(std::string_view endpoint);
+
 // A counter whose source starts again at 0 (a new SRT connection, a new QUIC
 // connection): the totals of the readings before each restart plus the
 // current one, so that the exported counter only goes up.

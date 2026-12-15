@@ -27,6 +27,7 @@ void expectEq(const std::string& actual, const std::string& expected, const char
 int main() {
     using moq2ts::safeName;
     using moq2ts::safeNamespace;
+    using moq2ts::endpointLabel;
 
     // moqx test/SafeTrackNameTest.cpp.
     expectEq(safeName("abcXYZ019_"), "abcXYZ019_", "pass-through set");
@@ -59,6 +60,19 @@ int main() {
     expectEq(safeNamespace("a-b/c d"), "a.2db-c.20d", "dash and space inside fields");
     expectEq(safeNamespace("conf.example.com/bin\xff\x01"), "conf.2eexample.2ecom-bin.ff.01",
              "moqx full-name vector, namespace part");
+
+    // The relay endpoint label: no query, fragment or user:password@.
+    expectEq(endpointLabel("mock://local?token=secret"), "mock://local", "query removed");
+    expectEq(endpointLabel("https://relay.example:443/moq#frag"), "https://relay.example:443/moq", "fragment removed");
+    expectEq(endpointLabel("moqt://user:pw@relay:4443/moq?token=x"), "moqt://relay:4443/moq",
+             "userinfo and query removed");
+    expectEq(endpointLabel("moqt://a@b@relay:4443"), "moqt://relay:4443", "the last '@' ends the userinfo");
+    expectEq(endpointLabel("relay.example:4443"), "relay.example:4443", "bare host:port unchanged");
+    expectEq(endpointLabel("user@relay.example:4443/moq"), "relay.example:4443/moq", "userinfo without a scheme");
+    expectEq(endpointLabel("moqt://[::1]:4443/moq?t=1"), "moqt://[::1]:4443/moq", "IPv6 literal kept");
+    expectEq(endpointLabel("https://relay/path@x"), "https://relay/path@x", "an '@' in the path is not userinfo");
+    expectEq(endpointLabel("  mock://local  "), "mock://local", "whitespace trimmed");
+    expectEq(endpointLabel(""), "", "empty");
 
     if (g_failures == 0) {
         std::printf("metrics label encoding tests passed\n");

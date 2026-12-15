@@ -447,7 +447,11 @@ int runConfig(QCoreApplication& app, const QString& path) {
         logLine(stderr, "error", QStringLiteral("Could not open MOQ publish session."));
         return 1;
     }
-    metrics.watch(publisher, redundant.get());
+    // The metrics follow the publish only when the endpoint was asked for:
+    // otherwise each Object would pay for a lock and a map lookup for nothing.
+    if (metricsEndpoint.enabled()) {
+        metrics.watch(publisher, redundant.get());
+    }
     pipeline.start(spec.relay, mpts, output);
 
     // As in main(): poll for SIGINT/SIGTERM and for the end of every program.
@@ -1074,7 +1078,10 @@ int main(int argc, char** argv) {
         logLine(stderr, "error", QStringLiteral("Could not open MOQ publish session."));
         return 1;
     }
-    metrics.watch(publisher, redundant.get());
+    // As above: only when the endpoint was asked for.
+    if (metricsRunner.enabled()) {
+        metrics.watch(publisher, redundant.get());
+    }
 
     pipeline.start(cfg, output);
 

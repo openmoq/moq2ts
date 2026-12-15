@@ -27,7 +27,11 @@ With `--config`, put the endpoint in the file instead:
 
 The endpoint has no authentication and no TLS. Keep it on the loopback address
 unless a firewall or a private network limits who can reach it: the series
-name the relay endpoint, the namespace and the track names. Each publisher
+name the relay endpoint (without its query, fragment or `user:password@`, which
+may carry a token), the namespace and the track names. On a loopback address
+the endpoint answers only requests whose `Host` is a loopback address or
+`localhost` (421 Misdirected Request otherwise), so that a web page cannot
+reach it through a host name pointed at 127.0.0.1 (DNS rebinding). Each publisher
 process needs its own port, so a remote Prometheus server scraping several
 publishers on one host needs a port per publisher opened to it, or a local
 proxy in front of them.
@@ -42,7 +46,9 @@ proxy in front of them.
 
 Other paths answer 404, other methods 405, a malformed request 400, and a
 request head over 8 KiB 431 (Request Header Fields Too Large). The server reads one request per connection and
-closes it after 5 s without a complete request.
+closes it after 5 s without a complete request. It keeps at most 32
+connections open and closes any above that at once, so that idle clients
+cannot use up the file descriptors the relay connections need.
 
 ## Labels
 
@@ -64,19 +70,19 @@ own counters.
 ## Series
 
 Counters (`_total`) only go up for the life of the process. moq2ts adds up the
-counts across reconnections, SRT reconnections and QUIC connections, so a
-reconnect does not reset them.
+counts across reconnections, SRT reconnections, QUIC connections and the new
+session that a change of the source's PAT starts, so none of them resets them.
 
 ### Process and session
 
 | Series | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `moq_publisher_info` | gauge | `version`, `sdk_version`, `draft`, `transport`, `mode` | Build and settings; always 1. `mode` is `per_program`, `transparent` or `mpts` |
-| `moq_publisher_relay_info` | gauge | `path`, `endpoint` | The relay endpoint of each path; always 1 |
+| `moq_publisher_relay_info` | gauge | `path`, `endpoint` | The relay endpoint of each path, without its query, fragment or `user:password@`; always 1 |
 | `moq_publisher_start_time_seconds` | gauge | | Unix time the process started |
 | `moq_publisher_namespace_accepted` | gauge | `path` | 1 while the relay has accepted the namespace in the current session |
 | `moq_publisher_session_state` | gauge | `path`, `state` | 1 for the current state, 0 for the others: `connecting`, `waiting_for_subscriber`, `publishing`, `reconnecting`. `publishing` means the session is sending at least one track, whether a subscriber asked for it with SUBSCRIBE or the relay asked for it in its PUBLISH_OK (then `moq_publisher_subscriptions_active` stays 0). With a moqxr that does not report the forwarded tracks, it falls back to the subscription count |
-| `moq_publisher_reconnects_total` | counter | `path` | Sessions the relay accepted after a session it had accepted was lost: a 1-minute outage with several failed attempts counts 1. The attempts are in `moq_publisher_session_failures_total`. Read every 200 ms, so a session shorter than that may go uncounted |
+| `moq_publisher_reconnects_total` | counter | `path` | Sessions the relay accepted after a session it had accepted was lost: a 1-minute outage with several failed attempts counts 1. The attempts are in `moq_publisher_session_failures_total`. A new session after a change of the source's PAT is not a reconnection. Read every 200 ms, so a session shorter than that may go uncounted. The `reconnects=` of the `[stats] path=N` lines is the same count |
 | `moq_publisher_session_failures_total` | counter | `path`, `kind` | Sessions that ended before the source: `retryable`, `endpoint_permanent`, `fatal`, `cancelled`, `closed_by_relay` |
 
 ### Objects
@@ -85,12 +91,12 @@ reconnect does not reset them.
 | --- | --- | --- | --- |
 | `moq_publisher_media_objects_total` | counter | | Media Objects the TS pipeline produced, of every program in `mpts` mode (not the catalog or timeline Objects) |
 | `moq_publisher_media_bytes_total` | counter | | Their payload bytes |
-| `moq_publisher_media_groups_total` | counter | | Media Groups started (the random access cadence) |
+| `moq_publisher_media_groups_total` | counter | `track` | Media Groups started (the random access cadence) |
 | `moq_publisher_objects_pulled_total` | counter | `path` | Objects handed to moqxr, catalog and timeline included |
 | `moq_publisher_bytes_pulled_total` | counter | `path` | Their payload bytes |
 | `moq_publisher_objects_sent_total` | counter | `path` | Objects moqxr accepted into the QUIC send queue (not acknowledged), all tracks |
 | `moq_publisher_bytes_sent_total` | counter | `path` | Their payload bytes |
-| `moq_publisher_last_object_pulled_timestamp_seconds` | gauge | `path` | Unix time the last media Object left the pipeline |
+| `moq_publisher_last_object_pulled_timestamp_seconds` | gauge | `track` | Unix time the last media Object of the track left the pipeline. A track that a change of the source's PAT replaced is dropped, so that it does not look stalled |
 
 Pulled minus sent is what moqxr did not send, mostly because nobody
 subscribed. `moq_publisher_objects_skipped_total` says why.
@@ -177,8 +183,11 @@ moq_publisher_srt_connected == 0
 # The endpoint is gone (process down, or its port still held by another process), for: 1m.
 up{job="moq-publisher"} == 0
 
-# The relay refuses the namespace.
+# The relay refuses the namespace. A series first appears at 1, which
+# increase() does not see, so the second half catches a series that is new.
 increase(moq_publisher_requests_rejected_total{request="publish_namespace"}[5m]) > 0
+  or (moq_publisher_requests_rejected_total{request="publish_namespace"}
+      unless moq_publisher_requests_rejected_total{request="publish_namespace"} offset 5m)
 
 # The session keeps dropping: accepted again more than 3 times in 10 minutes.
 increase(moq_publisher_reconnects_total[10m]) > 3

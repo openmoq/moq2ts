@@ -13,8 +13,10 @@
 #include <clocale>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "app/MetricsSnapshot.h"
 #include "app/PrometheusWriter.h"
@@ -327,6 +329,83 @@ void testCollectorWithMockPublisher() {
     const std::string text = moq2ts::renderPrometheusMetrics(in, true);
     expect(contains(text, "moq_publisher_objects_pulled_total{path=\"0\",namespace=\"live-ch1\"} 7"),
            "the pulled counter in the text");
+
+    // A PAT change ends the publish and starts one with a new track: the
+    // pulled counts go on from the first publish's, and the retired track's
+    // pulled time is dropped, so that it does not look stalled.
+    int producedAgain = 0;
+    const auto nextAgain = [&producedAgain]() -> std::optional<moq2ts::PublishedObject> {
+        if (producedAgain == 3) {
+            return std::nullopt;
+        }
+        moq2ts::PublishedObject object;
+        const int index = producedAgain++;
+        object.trackName = QStringLiteral("mux-2");
+        object.groupId = 0;
+        object.objectId = static_cast<std::uint64_t>(index);
+        object.startsGroup = index == 0;
+        object.payload = QByteArray(100, 'y');
+        return object;
+    };
+    expect(publisher.publishLiveObjects(cfg, QStringLiteral("mux-2"), {QStringLiteral("mux-2.timeline")},
+                                        QByteArray(50, 'c'), nextAgain, running),
+           "the second mock publish runs");
+    const moq2ts::MetricsInputs after = metrics.collect();
+    if (!after.paths.empty()) {
+        expect(after.paths.front().pulledObjects == 11 && after.paths.front().pulledBytes == 1000,
+               "pulled counts go on across publishes: 7 + the catalog and three Objects, got " +
+                   std::to_string(after.paths.front().pulledObjects));
+    }
+    expect(after.lastPulledUnixSeconds.size() == 1 && after.lastPulledUnixSeconds.count("mux-2") == 1,
+           "only the current track has a pulled time");
+    expect(after.mediaGroups.count("mux-1") == 1 && after.mediaGroups.count("mux-2") == 1,
+           "the Group counters of both tracks stay");
+}
+
+// A reading taken while a connection's counts move to the totals (as
+// during stop()) is lower than the one before: the exported counters keep
+// the higher value, and a track missing from the reading keeps its series.
+void testCountersNeverDip() {
+    std::map<int, moq2ts::PathMetrics> exported;
+    moq2ts::PathMetrics first;
+    first.index = 0;
+    first.sentObjects = 100;
+    first.sentBytes = 10000;
+    first.pulledObjects = 120;
+    first.hasTrackStats = true;
+    moq2ts::TrackSentMetrics track;
+    track.track = "mux-1";
+    track.objects = 90;
+    track.bytes = 9000;
+    track.groups = 9;
+    first.tracks.push_back(track);
+    first.hasRelayAnswers = true;
+    first.rejections.push_back({"subscribe", "unauthorized", 2});
+    std::vector<moq2ts::PathMetrics> paths{first};
+    moq2ts::PublisherMetrics::keepCountersRising(paths, exported);
+    expect(paths.front().sentObjects == 100, "the first reading passes unchanged");
+
+    moq2ts::PathMetrics dip;
+    dip.index = 0;
+    dip.sentObjects = 40;  // the live connection is gone, not yet in the totals
+    dip.sentBytes = 4000;
+    dip.pulledObjects = 125;
+    paths = {dip};
+    moq2ts::PublisherMetrics::keepCountersRising(paths, exported);
+    const moq2ts::PathMetrics& held = paths.front();
+    expect(held.sentObjects == 100 && held.sentBytes == 10000, "the sent counts do not go down");
+    expect(held.pulledObjects == 125, "a count that rose is kept");
+    expect(held.tracks.size() == 1 && held.tracks.front().objects == 90 && held.hasTrackStats,
+           "a track missing from the reading keeps its count");
+    expect(held.rejections.size() == 1 && held.rejections.front().count == 2 && held.hasRelayAnswers,
+           "a refusal missing from the reading keeps its count");
+
+    moq2ts::PathMetrics later = dip;
+    later.sentObjects = 130;
+    later.sentBytes = 13000;
+    paths = {later};
+    moq2ts::PublisherMetrics::keepCountersRising(paths, exported);
+    expect(paths.front().sentObjects == 130, "the counts follow again once the totals have them");
 }
 
 // The session state: a relay that asks for a track in its PUBLISH_OK sends
@@ -378,6 +457,7 @@ int main(int argc, char** argv) {
     testInfo();
     testCountersKeepGoingUp();
     testCollectorWithMockPublisher();
+    testCountersNeverDip();
     testSessionState();
     if (g_failures == 0) {
         std::printf("metrics snapshot tests passed\n");

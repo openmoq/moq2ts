@@ -8,6 +8,7 @@
 #include <QDebug>
 #include <QFile>
 #include <QMutexLocker>
+#include <QScopeGuard>
 #include <QThread>
 
 #include <algorithm>
@@ -287,6 +288,7 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
                                         const QByteArray& catalog,
                                         std::function<std::optional<PublishedObject>()> nextObject,
                                         std::atomic<bool>& running) {
+    emit tracksStarted(QStringList{mediaTrackName} + sideTrackNames);
 #ifdef MOQ2TS_HAS_MOQXR
     {
         QMutexLocker locker(&m_mutex);
@@ -330,6 +332,13 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
         // track, so that Group IDs keep increasing (MOQT 2.3.1).
         auto state = std::make_shared<LiveResumeState>();
         state->catalog = catalog;
+        // The totals go on from those of the publishes before this one.
+        state->objects.store(m_pulledEndedObjects, std::memory_order_relaxed);
+        state->bytes.store(m_pulledEndedBytes, std::memory_order_relaxed);
+        const auto keepPulled = qScopeGuard([this, state] {
+            m_pulledEndedObjects = state->objects.load(std::memory_order_acquire);
+            m_pulledEndedBytes = state->bytes.load(std::memory_order_acquire);
+        });
         auto lookahead = std::make_shared<ObjectLookahead>(std::move(nextObject));
         const bool mayReconnect = cfg.liveSource && cfg.reconnect;
         const auto isStopped = [this] {
@@ -674,8 +683,13 @@ bool MoqxrPublisher::publishLiveObjectsMock(const QByteArray& catalog,
         ~MockPublishingReset() { flag.store(false, std::memory_order_relaxed); }
     } mockPublishingReset{m_mockPublishing};
     qDebug() << "MOCK MSFTS catalog bytes=" << catalog.size();
-    int64_t publisherObjects = 1;
-    int64_t publisherBytes = catalog.size();
+    // The totals go on from those of the publishes before this one.
+    int64_t publisherObjects = m_pulledEndedObjects + 1;
+    int64_t publisherBytes = m_pulledEndedBytes + catalog.size();
+    const auto keepPulled = qScopeGuard([&] {
+        m_pulledEndedObjects = publisherObjects;
+        m_pulledEndedBytes = publisherBytes;
+    });
     emit framePublished(QStringLiteral("catalog"), publisherBytes, publisherObjects);
 
     // The same look-ahead as the real path, so the mock logs what it would

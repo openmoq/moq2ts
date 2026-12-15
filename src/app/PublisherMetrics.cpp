@@ -3,6 +3,8 @@
 #include "../publish/MoqxrPublisher.h"
 #include "../publish/RedundantPublisher.h"
 
+#include <algorithm>
+
 namespace moq2ts {
 
 namespace {
@@ -54,8 +56,13 @@ void PublisherMetrics::watch(MoqxrPublisher& publisher, RedundantPublisher* redu
                          },
                          Qt::DirectConnection);
     };
+    const auto followTracks = [this](MoqxrPublisher& path) {
+        QObject::connect(&path, &MoqxrPublisher::tracksStarted, &path,
+                         [this](const QStringList& tracks) { retainTracks(tracks); }, Qt::DirectConnection);
+    };
     if (redundant == nullptr) {
         followPulls(publisher, true);
+        followTracks(publisher);
         QObject::connect(&publisher, &MoqxrPublisher::groupOpened, &publisher,
                          [this](const QString& track, qulonglong) { recordGroupOpened(track); }, Qt::DirectConnection);
         return;
@@ -65,6 +72,7 @@ void PublisherMetrics::watch(MoqxrPublisher& publisher, RedundantPublisher* redu
     for (int path = 0; path < redundant->pathCount(); ++path) {
         if (MoqxrPublisher* pathPublisher = redundant->pathPublisher(path)) {
             followPulls(*pathPublisher, false);
+            followTracks(*pathPublisher);
         }
     }
     QObject::connect(redundant, &RedundantPublisher::groupOpened, redundant,
@@ -79,6 +87,17 @@ void PublisherMetrics::recordPulled(const QString& track, std::int64_t, std::int
     std::lock_guard lock(m_mutex);
     double& last = m_lastPulled[track.toStdString()];
     last = std::max(last, now);
+}
+
+void PublisherMetrics::retainTracks(const QStringList& tracks) {
+    std::lock_guard lock(m_mutex);
+    for (auto it = m_lastPulled.begin(); it != m_lastPulled.end();) {
+        if (tracks.contains(QString::fromStdString(it->first))) {
+            ++it;
+        } else {
+            it = m_lastPulled.erase(it);
+        }
+    }
 }
 
 void PublisherMetrics::recordGroupOpened(const QString& track) {
@@ -137,6 +156,7 @@ MetricsInputs PublisherMetrics::collect() const {
         std::lock_guard lock(m_mutex);
         in.mediaGroups = m_groups;
         in.lastPulledUnixSeconds = m_lastPulled;
+        keepCountersRising(in.paths, m_exported);
     }
     if (m_srt) {
         in.srt = m_srt();
@@ -145,6 +165,77 @@ MetricsInputs PublisherMetrics::collect() const {
         in.sourceGaps = m_gaps();
     }
     return in;
+}
+
+namespace {
+
+template <typename T>
+void atLeast(T& value, T floor) {
+    value = std::max(value, floor);
+}
+
+void atLeast(std::optional<std::int64_t>& value, const std::optional<std::int64_t>& floor) {
+    if (floor && (!value || *value < *floor)) {
+        value = floor;
+    }
+}
+
+} // namespace
+
+void PublisherMetrics::keepCountersRising(std::vector<PathMetrics>& paths, std::map<int, PathMetrics>& exported) {
+    for (PathMetrics& path : paths) {
+        const auto before = exported.find(path.index);
+        if (before != exported.end()) {
+            const PathMetrics& floor = before->second;
+            atLeast(path.sentObjects, floor.sentObjects);
+            atLeast(path.sentBytes, floor.sentBytes);
+            atLeast(path.pulledObjects, floor.pulledObjects);
+            atLeast(path.pulledBytes, floor.pulledBytes);
+            atLeast(path.reconnects, floor.reconnects);
+            atLeast(path.goawayReceived, floor.goawayReceived);
+            for (std::size_t kind = 0; kind < path.failures.size(); ++kind) {
+                atLeast(path.failures[kind], floor.failures[kind]);
+            }
+            // A track or a rejection missing from this reading keeps its
+            // series, at the count it had.
+            for (const TrackSentMetrics& old : floor.tracks) {
+                auto track = std::find_if(path.tracks.begin(), path.tracks.end(),
+                                          [&](const TrackSentMetrics& t) { return t.track == old.track; });
+                if (track == path.tracks.end()) {
+                    path.tracks.push_back(old);
+                    continue;
+                }
+                atLeast(track->objects, old.objects);
+                atLeast(track->bytes, old.bytes);
+                atLeast(track->groups, old.groups);
+                for (std::size_t reason = 0; reason < track->skipped.size(); ++reason) {
+                    atLeast(track->skipped[reason], old.skipped[reason]);
+                }
+                if (old.lastSentUnixSeconds &&
+                    (!track->lastSentUnixSeconds || *track->lastSentUnixSeconds < *old.lastSentUnixSeconds)) {
+                    track->lastSentUnixSeconds = old.lastSentUnixSeconds;
+                }
+            }
+            if (!floor.tracks.empty()) {
+                path.hasTrackStats = true;
+            }
+            for (const RelayRejection& old : floor.rejections) {
+                auto rejection = std::find_if(path.rejections.begin(), path.rejections.end(),
+                                              [&](const RelayRejection& r) {
+                                                  return r.request == old.request && r.code == old.code;
+                                              });
+                if (rejection == path.rejections.end()) {
+                    path.rejections.push_back(old);
+                } else {
+                    atLeast(rejection->count, old.count);
+                }
+            }
+            if (floor.hasRelayAnswers) {
+                path.hasRelayAnswers = true;
+            }
+        }
+        exported[path.index] = path;
+    }
 }
 
 } // namespace moq2ts
