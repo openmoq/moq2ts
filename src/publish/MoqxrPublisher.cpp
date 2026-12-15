@@ -1,5 +1,6 @@
 #include "MoqxrPublisher.h"
 #include "CloseDelay.h"
+#include "EndpointLog.h"
 #include "LiveSourceEnd.h"
 #include "ObjectLookahead.h"
 #include "ReconnectPolicy.h"
@@ -260,7 +261,7 @@ bool MoqxrPublisher::connect(const PublishConfig& cfg) {
     }
 
     m_connected = true;
-    emit connectionStateChanged(true, QString("moqxr publisher configured for %1; namespace=%2").arg(m_endpoint, m_namespace));
+    emit connectionStateChanged(true, QString("moqxr publisher configured for %1; namespace=%2").arg(endpointForLog(m_endpoint), m_namespace));
     return true;
 #else
     if (!useMockTransport(cfg)) {
@@ -278,7 +279,7 @@ bool MoqxrPublisher::connectMock(const PublishConfig& cfg) {
     }
 
     m_connected = true;
-    emit connectionStateChanged(true, QString("Mock publisher connected to %1; namespace=%2").arg(m_endpoint, m_namespace));
+    emit connectionStateChanged(true, QString("Mock publisher connected to %1; namespace=%2").arg(endpointForLog(m_endpoint), m_namespace));
     return true;
 }
 

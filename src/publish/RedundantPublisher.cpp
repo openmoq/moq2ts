@@ -1,4 +1,5 @@
 #include "RedundantPublisher.h"
+#include "EndpointLog.h"
 
 #include <QDebug>
 #include <QThread>
@@ -98,7 +99,7 @@ bool RedundantPublisher::connect(const PublishConfig& cfg) {
     for (int index = 0; index < pathCount(); ++index) {
         Path& path = *m_paths[static_cast<std::size_t>(index)];
         if (!path.output->connect(pathConfig(cfg, index))) {
-            emit publishError(QStringLiteral("path=%1: cannot open the publish session to %2.").arg(index).arg(path.endpoint));
+            emit publishError(QStringLiteral("path=%1: cannot open the publish session to %2.").arg(index).arg(endpointForLog(path.endpoint)));
             for (const auto& other : m_paths) {
                 other->output->stop();
             }
@@ -108,7 +109,7 @@ bool RedundantPublisher::connect(const PublishConfig& cfg) {
     m_connected.store(true, std::memory_order_release);
     QStringList endpoints;
     for (const auto& path : m_paths) {
-        endpoints << path->endpoint;
+        endpoints << endpointForLog(path->endpoint);
     }
     emit connectionStateChanged(true, QStringLiteral("Publishing the same Objects to %1 relays: %2")
                                           .arg(pathCount())
@@ -137,7 +138,7 @@ bool RedundantPublisher::publishLiveObjects(const PublishConfig& cfg,
         // A path that the end of an earlier session stopped (a PAT change
         // starts a new one) connects again.
         if (!path.output->connected() && !path.output->connect(pathCfg)) {
-            qWarning("path=%d: cannot open the publish session to %s.", index, qUtf8Printable(path.endpoint));
+            qWarning("path=%d: cannot open the publish session to %s.", index, qUtf8Printable(endpointForLog(path.endpoint)));
             path.queue.close(true);
             path.done.store(true, std::memory_order_release);
             continue;
@@ -166,7 +167,7 @@ bool RedundantPublisher::publishLiveObjects(const PublishConfig& cfg,
             path.done.store(true, std::memory_order_release);
             if (!ok) {
                 qWarning("path=%d: the publish to %s failed; the other relays carry on.", index,
-                         qUtf8Printable(path.endpoint));
+                         qUtf8Printable(endpointForLog(path.endpoint)));
             }
         });
     }
@@ -253,7 +254,7 @@ void RedundantPublisher::waitForPaths() {
             }
             if (now - progress[index] >= limit) {
                 qWarning("path=%d: %s %s for %lld ms after the source ended (%lld Objects left); stopping it.",
-                         static_cast<int>(index), qUtf8Printable(path.endpoint),
+                         static_cast<int>(index), qUtf8Printable(endpointForLog(path.endpoint)),
                          endSeen[index] ? "did not finish its session"
                                         : (counters.popped == 0 ? "took no Object" : "took no further Object"),
                          static_cast<long long>(limit.count()), static_cast<long long>(counters.queuedObjects));
