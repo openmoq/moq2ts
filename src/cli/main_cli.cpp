@@ -36,6 +36,7 @@
 #include "app/PublishConfig.h"
 #include "app/PublisherMetrics.h"
 #include "cli/EndpointsFile.h"
+#include "publish/EndpointLog.h"
 #include "media/LivePipeline.h"
 #include "publish/MoqxrPublisher.h"
 #include "publish/RedundantPublisher.h"
@@ -95,7 +96,7 @@ QStringList readEndpointsFile(const QString& path, QString* error) {
         static const char* const kSchemes[] = {"moqt://", "https://", "http://", "mock://"};
         if (std::none_of(std::begin(kSchemes), std::end(kSchemes),
                          [&line](const char* scheme) { return line.startsWith(QLatin1String(scheme)); })) {
-            *error = QStringLiteral("The endpoints file %1 has a line that is not a relay URL: %2").arg(path, line);
+            *error = QStringLiteral("The endpoints file %1 has a line that is not a relay URL: %2").arg(path, moq2ts::endpointForLog(line));
             return {};
         }
         // So does a relay URL that the publish would refuse, before any
@@ -103,11 +104,11 @@ QStringList readEndpointsFile(const QString& path, QString* error) {
         const QString unusable = moq2ts::endpointError(line);
         if (!unusable.isEmpty()) {
             *error = QStringLiteral("The endpoints file %1 has a relay URL that cannot be used: %2 (%3).")
-                         .arg(path, line, unusable);
+                         .arg(path, moq2ts::endpointForLog(line), unusable);
             return {};
         }
         if (endpoints.contains(line)) {
-            *error = QStringLiteral("The endpoints file %1 names %2 twice.").arg(path, line);
+            *error = QStringLiteral("The endpoints file %1 names %2 twice.").arg(path, moq2ts::endpointForLog(line));
             return {};
         }
         endpoints << line;

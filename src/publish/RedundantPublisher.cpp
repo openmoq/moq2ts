@@ -260,7 +260,7 @@ QString RedundantPublisher::applyEndpoints(const QStringList& requested) {
     for (const QString& endpoint : endpoints) {
         const QString error = endpointError(endpoint);
         if (!error.isEmpty()) {
-            return QStringLiteral("The relay %1 cannot be used (%2); the relays stay as they are.").arg(endpoint, error);
+            return QStringLiteral("The relay %1 cannot be used (%2); the relays stay as they are.").arg(endpointForLog(endpoint), error);
         }
     }
     QStringList added;
