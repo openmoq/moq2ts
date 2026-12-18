@@ -132,8 +132,11 @@ public:
     // MoqxrPublisher::fillPathMetrics), what it pulled, and its queue.
     void fillPathMetrics(int path, PathMetrics& out) const;
     // The MoqxrPublisher of path id, null for a test path or a path that is
-    // gone. The paths exist once connect() has run.
+    // gone. The first paths exist once connect() has run; pathAdded() tells
+    // of the later ones. A removed path frees it: only connect to its signals.
     MoqxrPublisher* pathPublisher(int path) const;
+    // MoqxrPublisher::sample() of every path that publishes, from any thread.
+    void samplePaths() const;
 
 signals:
     // A path's state carries its "path=N" label.
@@ -143,6 +146,10 @@ signals:
     // As MoqxrPublisher::groupOpened, once for all the paths: when the first
     // path opens the Group. Emitted from a path's thread.
     void groupOpened(const QString& track, qulonglong groupId);
+    // A path added by applyEndpoints(), before it publishes; publisher is null
+    // for a test path. Emitted with the paths locked: a slot must not call
+    // this publisher back.
+    void pathAdded(int id, MoqxrPublisher* publisher);
 
 private:
     std::mutex m_groupMutex;
@@ -164,6 +171,8 @@ private:
         // lines are moqxr->reconnects(), as in /metrics; state's own count
         // only stands in for a path whose output is not a MoqxrPublisher.
         PathState state;
+        // moqxr->reconnects() when a removed path was freed, for its [final] line.
+        std::optional<std::uint64_t> finalReconnects;
         // The path's publish of the current call has ended, and how.
         std::atomic<bool> done{false};
         std::atomic<bool> ok{false};

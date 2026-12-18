@@ -146,6 +146,7 @@ void RedundantPublisher::addPathLocked(const QString& endpoint) {
     PathPtr path = makePath(m_nextId++, endpoint);
     m_paths.push_back(path);
     emit connectionStateChanged(true, QStringLiteral("path=%1: added for %2").arg(path->id).arg(endpointForLog(endpoint)));
+    emit pathAdded(path->id, path->moqxr);
     if (m_session.active) {
         // It joins a publish under way: it starts at the next Group.
         path->queue.reopen();
@@ -218,6 +219,9 @@ void RedundantPublisher::reapLocked() {
             path.stopper.join();
         }
         // Only the totals of a removed path are read from now on.
+        if (path.moqxr != nullptr) {
+            path.finalReconnects = path.moqxr->reconnects();
+        }
         path.moqxr = nullptr;
         path.output.reset();
         m_retired.push_back(*it);
@@ -276,6 +280,8 @@ QString RedundantPublisher::applyEndpoints(const QStringList& requested) {
             if (!path->thread.joinable()) {
                 path->done.store(true, std::memory_order_release);
             }
+            // Its [final] line shows it down.
+            path->state.observe(false);
             // A stop may wait for a relay that does not answer (the close
             // drain): it runs on its own thread, and reapLocked() waits for it.
             path->stopper = std::thread([raw = path.get(), output = path->output]() {
@@ -584,9 +590,12 @@ std::optional<bool> RedundantPublisher::observePathState(int id) {
 namespace {
 
 // The reconnections of a path for its [stats] and [final] lines: those of
-// its MoqxrPublisher, the same count as moq_publisher_reconnects_total.
-std::uint64_t pathReconnects(const MoqxrPublisher* moqxr, const PathState& state) {
-    return moqxr != nullptr ? moqxr->reconnects() : static_cast<std::uint64_t>(state.reconnects());
+// its MoqxrPublisher, the same count as moq_publisher_reconnects_total, or
+// the count taken when a removed path freed it.
+std::uint64_t pathReconnects(const MoqxrPublisher* moqxr, const std::optional<std::uint64_t>& final,
+                             const PathState& state) {
+    return moqxr != nullptr ? moqxr->reconnects()
+                            : final.value_or(static_cast<std::uint64_t>(state.reconnects()));
 }
 
 } // namespace
@@ -658,7 +667,7 @@ QString RedundantPublisher::pathStatsFields(int id) {
         .arg(counters.droppedBytes)
         .arg(counters.queuedBytes)
         .arg(path->state.up() ? "up" : "down")
-        .arg(pathReconnects(path->moqxr, path->state));
+        .arg(pathReconnects(path->moqxr, path->finalReconnects, path->state));
 }
 
 QString RedundantPublisher::pathFinalFields(int id) const {
@@ -674,7 +683,7 @@ QString RedundantPublisher::pathFinalFields(int id) const {
         .arg(counters.droppedObjects)
         .arg(counters.droppedBytes)
         .arg(path->state.up() ? "up" : "down")
-        .arg(pathReconnects(path->moqxr, path->state));
+        .arg(pathReconnects(path->moqxr, path->finalReconnects, path->state));
 }
 
 void RedundantPublisher::fillPathMetrics(int id, PathMetrics& out) const {
@@ -695,6 +704,15 @@ void RedundantPublisher::fillPathMetrics(int id, PathMetrics& out) const {
     out.queueBytes = counters.queuedBytes;
     out.droppedObjects = counters.droppedObjects;
     out.droppedBytes = counters.droppedBytes;
+}
+
+void RedundantPublisher::samplePaths() const {
+    std::lock_guard lock(m_pathsMutex);
+    for (const PathPtr& path : m_paths) {
+        if (path->moqxr != nullptr) {
+            path->moqxr->sample();
+        }
+    }
 }
 
 MoqxrPublisher* RedundantPublisher::pathPublisher(int id) const {
