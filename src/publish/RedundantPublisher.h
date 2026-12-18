@@ -169,6 +169,10 @@ private:
         std::atomic<bool> ok{false};
         // Runs the path's publish of the current call.
         std::thread thread;
+        // A removed path's stop, which may wait for its relay: it runs here so
+        // that applyEndpoints() returns at once. stopped is its last step.
+        std::thread stopper;
+        std::atomic<bool> stopped{false};
     };
     using PathPtr = std::shared_ptr<Path>;
 

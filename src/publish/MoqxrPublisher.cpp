@@ -545,6 +545,11 @@ bool MoqxrPublisher::publishLiveObjects(const PublishConfig& cfg,
             auto activePublisher = std::make_shared<openmoq::publisher::Publisher>(publisherConfig);
             {
                 QMutexLocker locker(&m_mutex);
+                // A stop() that came before this connection found no
+                // publisher to stop: it ends the publish here.
+                if (!m_connected) {
+                    return true;
+                }
                 m_activePublisher = activePublisher;
                 ++m_connectionSerial;
             }

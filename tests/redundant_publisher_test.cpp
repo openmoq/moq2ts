@@ -161,8 +161,15 @@ public:
         returned.store(true);
         return true;
     }
-    void stop() override { m_connected = false; }
+    void stop() override {
+        m_connected = false;
+        // As a MoqxrPublisher whose relay does not answer the close.
+        std::this_thread::sleep_for(stopTakes);
+    }
     bool connected() const override { return m_connected; }
+
+    // How long stop() takes.
+    std::chrono::milliseconds stopTakes{0};
 
     // Read once the publish has returned: its threads have ended then.
     PublishConfig config;
@@ -1060,6 +1067,55 @@ int main() {
         ok &= expect(b->publishes.load() == 1 && names(b->objects) == names(sent),
                      "runtime revive-listed: path b is untouched and gets everything");
         ok &= expect(publisher.pathIds() == (std::vector<int>{0, 1}), "runtime revive-listed: the ids stay");
+    }
+
+    // Runtime relays: removing a path whose stop waits for its relay (the
+    // close drain of a relay that does not answer) returns at once. The
+    // other path goes on meanwhile, and the stop ends on its own thread.
+    {
+        PathBook book;
+        book.setUp = [](int id, TestPath& path) {
+            if (id == 1) {
+                path.stopTakes = std::chrono::milliseconds(1500);
+            }
+        };
+        std::chrono::steady_clock::duration applyTook{};
+        {
+            RedundantPublisher publisher(book.factory(), moq2ts::kPathQueueBytes);
+            publisher.setReloadable(true);
+            const PublishConfig cfg = twoRelays();
+            ok &= expect(publisher.connect(cfg), "runtime slow stop: connect");
+            int step = 0;
+            int aAfterRemove = -1;
+            std::atomic<bool> running{true};
+            publisher.publishLiveObjects(
+                cfg, QStringLiteral("v"), {}, QByteArray("{}"),
+                [&]() -> std::optional<PublishedObject> {
+                    ++step;
+                    if (step == 5) {
+                        const auto start = std::chrono::steady_clock::now();
+                        publisher.applyEndpoints({cfg.moqEndpoints.at(0)});
+                        applyTook = std::chrono::steady_clock::now() - start;
+                    }
+                    if (step == 12) {
+                        // Path a takes Objects after the removal.
+                        waitFor([&] { return book.at(0)->received.load() >= 11; }, 500);
+                        aAfterRemove = book.at(0)->received.load();
+                    }
+                    if (step > 20) {
+                        return std::nullopt;
+                    }
+                    return media(static_cast<std::uint64_t>(step / 4), static_cast<std::uint64_t>(step % 4));
+                },
+                running);
+            ok &= expect(aAfterRemove >= 11, "runtime slow stop: path a goes on after the removal");
+            ok &= expect(publisher.pathIds() == std::vector<int>{0}, "runtime slow stop: path b is removed");
+        }
+        ok &= expect(applyTook < std::chrono::milliseconds(500),
+                     "runtime slow stop: the removal returns before the stop ends: " +
+                         std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(applyTook).count()) +
+                         " ms");
+        ok &= expect(book.at(1)->returned.load(), "runtime slow stop: path b's publish has ended");
     }
 
     if (ok) {

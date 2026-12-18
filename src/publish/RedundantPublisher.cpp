@@ -19,6 +19,19 @@ RedundantPublisher::RedundantPublisher(PathFactory factory, std::int64_t queueBy
 
 RedundantPublisher::~RedundantPublisher() {
     stop();
+    // A removed path's stop may still run.
+    std::vector<std::thread> stoppers;
+    {
+        std::lock_guard lock(m_pathsMutex);
+        for (const PathPtr& path : m_retiring) {
+            if (path->stopper.joinable()) {
+                stoppers.push_back(std::move(path->stopper));
+            }
+        }
+    }
+    for (std::thread& stopper : stoppers) {
+        stopper.join();
+    }
 }
 
 RedundantPublisher::PathPtr RedundantPublisher::makePath(int id, const QString& endpoint) {
@@ -144,6 +157,12 @@ void RedundantPublisher::addPathLocked(const QString& endpoint) {
 void RedundantPublisher::startPathLocked(const PathPtr& path) {
     const PublishConfig pathCfg = pathConfig(m_session.cfg, path->endpoint);
     path->ok.store(false, std::memory_order_release);
+    // After stop(), which has collected the paths it stops, none starts.
+    if (!m_connected.load(std::memory_order_acquire)) {
+        path->queue.close(true);
+        path->done.store(true, std::memory_order_release);
+        return;
+    }
     path->done.store(false, std::memory_order_release);
     // A path that the end of an earlier session stopped (a PAT change starts
     // a new one), or a new one, connects.
@@ -186,13 +205,17 @@ void RedundantPublisher::startPathLocked(const PathPtr& path) {
 void RedundantPublisher::reapLocked() {
     for (auto it = m_retiring.begin(); it != m_retiring.end();) {
         Path& path = **it;
-        if (!path.done.load(std::memory_order_acquire)) {
+        if (!path.done.load(std::memory_order_acquire) ||
+            (path.stopper.joinable() && !path.stopped.load(std::memory_order_acquire))) {
             ++it;
             continue;
         }
-        // done is the thread's last step, so the join does not wait.
+        // done and stopped are the threads' last steps, so the joins do not wait.
         if (path.thread.joinable()) {
             path.thread.join();
+        }
+        if (path.stopper.joinable()) {
+            path.stopper.join();
         }
         // Only the totals of a removed path are read from now on.
         path.moqxr = nullptr;
@@ -234,7 +257,6 @@ QString RedundantPublisher::applyEndpoints(const QStringList& requested) {
             return QStringLiteral("The relay %1 cannot be used (%2); the relays stay as they are.").arg(endpoint, error);
         }
     }
-    std::vector<std::shared_ptr<IMoqOutput>> toStop;
     QStringList added;
     QStringList removed;
     QStringList waiting;
@@ -254,14 +276,15 @@ QString RedundantPublisher::applyEndpoints(const QStringList& requested) {
             if (!path->thread.joinable()) {
                 path->done.store(true, std::memory_order_release);
             }
+            // A stop may wait for a relay that does not answer (the close
+            // drain): it runs on its own thread, and reapLocked() waits for it.
+            path->stopper = std::thread([raw = path.get(), output = path->output]() {
+                output->stop();
+                raw->stopped.store(true, std::memory_order_release);
+            });
             m_retiring.push_back(path);
-            toStop.push_back(path->output);
             removed << QStringLiteral("path=%1 (%2)").arg(path->id).arg(endpointForLog(path->endpoint));
         }
-    }
-    // Outside the lock: a stop closes the path's connection.
-    for (const auto& output : toStop) {
-        output->stop();
     }
     {
         std::lock_guard lock(m_pathsMutex);
