@@ -62,6 +62,8 @@ public:
         m_sending.clear();
         m_closed = false;
         m_endTaken = false;
+        // A restarted path counts as one that has taken nothing yet.
+        m_popped = 0;
     }
 
     // Queues object, or drops it as the class comment says. Never blocks.

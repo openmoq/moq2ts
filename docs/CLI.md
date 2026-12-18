@@ -137,6 +137,11 @@ sessions untouched:
 - A file that cannot be read, names no relay, names one twice, or has a line
   that is not a usable relay URL (a scheme, then `host:port` with a port from 1
   to 65535) changes nothing. At start, such a file stops moq2ts.
+- A relay is matched by its exact URL: a change of case or a trailing slash
+  removes the old path and adds a new one.
+
+To change the file, write a new one and rename it over the old one, so that a
+reload never reads a file half written.
 
 Each reload logs one `[conn]` line with the relays added, removed, waiting, and
 restarted. With the file, moq2ts uses the multi-relay paths even for one relay, so the

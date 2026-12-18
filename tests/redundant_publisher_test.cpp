@@ -1128,6 +1128,27 @@ int main() {
         ok &= expect(book.at(1)->returned.load(), "runtime slow stop: path b's publish has ended");
     }
 
+    // A path restarted by a reload counts its pulls on from its earlier
+    // publish, which counted from 0 (MoqxrPublisher's framePublished).
+    {
+        moq2ts::PublishTotals totals;
+        totals.recordPulled(10, 1000);
+        totals.startPublish();
+        totals.recordPulled(3, 300);
+        ok &= expect(totals.pulledObjects() == 13 && totals.pulledBytes() == 1300,
+                     "totals: a restarted path keeps its earlier pulls");
+    }
+
+    // A reopened queue counts as one that has taken nothing yet, so that the
+    // end of the publish gives a restarted path the longer wait.
+    {
+        PathQueue queue(1 << 20);
+        queue.push(media(0, 0));
+        queue.pop(std::chrono::milliseconds(0));
+        queue.reopen();
+        ok &= expect(queue.counters().popped == 0, "queue: reopen() starts the popped count again");
+    }
+
     // An --endpoints-file line: '#' at the start or after a space or a tab
     // starts a comment; a '#' inside a URL stays.
     {

@@ -165,6 +165,8 @@ void RedundantPublisher::startPathLocked(const PathPtr& path) {
         return;
     }
     path->done.store(false, std::memory_order_release);
+    // Each publish counts its pulls from 0: those of the earlier ones stay.
+    path->totals.startPublish();
     // A path that the end of an earlier session stopped (a PAT change starts
     // a new one), or a new one, connects.
     if (!path->output->connected() && !path->output->connect(pathCfg)) {
