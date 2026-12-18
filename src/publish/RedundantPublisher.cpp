@@ -306,6 +306,8 @@ QString RedundantPublisher::applyEndpoints(const QStringList& requested) {
                     }
                     path.queue.reopen();
                     path.queue.startAfter(m_session.lastGroup);
+                    // Its earlier failed attempts do not count against it.
+                    path.output->restart();
                     startPathLocked(*listed);
                     restarted << QStringLiteral("path=%1").arg(path.id);
                 }

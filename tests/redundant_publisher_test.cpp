@@ -167,9 +167,12 @@ public:
         std::this_thread::sleep_for(stopTakes);
     }
     bool connected() const override { return m_connected; }
+    void restart() override { restarts.fetch_add(1); }
 
     // How long stop() takes.
     std::chrono::milliseconds stopTakes{0};
+    // How often restart() was called.
+    std::atomic<int> restarts{0};
 
     // Read once the publish has returned: its threads have ended then.
     PublishConfig config;
@@ -211,6 +214,7 @@ public:
     }
     void stop() override { m_path->stop(); }
     bool connected() const override { return m_path->connected(); }
+    void restart() override { m_path->restart(); }
 
 private:
     std::shared_ptr<TestPath> m_path;
@@ -1066,6 +1070,11 @@ int main() {
                      "runtime revive-listed: path a restarts at the next Group: " + names(a->objects));
         ok &= expect(b->publishes.load() == 1 && names(b->objects) == names(sent),
                      "runtime revive-listed: path b is untouched and gets everything");
+        // The restarted path's output forgets its failed attempts (for a
+        // MoqxrPublisher, its reconnection policy), so that it gets the
+        // attempts of a new publish. The healthy path is not restarted.
+        ok &= expect(a->restarts.load() == 1 && b->restarts.load() == 0,
+                     "runtime revive-listed: only the failed path's output is restarted");
         ok &= expect(publisher.pathIds() == (std::vector<int>{0, 1}), "runtime revive-listed: the ids stay");
     }
 

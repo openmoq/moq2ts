@@ -156,6 +156,9 @@ public:
                                     std::atomic<bool>& running) = 0;
     virtual void stop() = 0;
     virtual bool connected() const = 0;
+    // Before a publish that starts a failed output again: its earlier failed
+    // connection attempts no longer count.
+    virtual void restart() {}
 };
 
 class MoqxrPublisher final : public QObject, public IMoqOutput {
@@ -172,6 +175,9 @@ public:
                             std::function<std::optional<PublishedObject>()> nextObject,
                             std::atomic<bool>& running) override;
     void stop() override;
+    // Resets the reconnection policy: the next publish gets the attempts of a
+    // new one. Not while a publish runs.
+    void restart() override;
     // What moqxr has sent so far over all the connections of this run, read
     // while the publish runs. False before any connection exists. Thread-safe.
     bool sentSoFar(int64_t& objects, int64_t& bytes) const;

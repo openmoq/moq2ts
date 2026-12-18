@@ -1028,6 +1028,10 @@ bool MoqxrPublisher::sdkReportsPathQuality() {
 #endif
 }
 
+void MoqxrPublisher::restart() {
+    m_reconnectPolicy = ReconnectPolicy{};
+}
+
 void MoqxrPublisher::stop() {
 #ifdef MOQ2TS_HAS_MOQXR
     std::shared_ptr<openmoq::publisher::Publisher> publisherToStop;
