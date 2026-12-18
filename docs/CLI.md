@@ -60,7 +60,7 @@ Binaries: `build/moq2ts-cli` (real) or `build-mock/moq2ts-cli` (mock).
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--endpoint <url>` | `mock://local` | MOQT relay URL (`moqt://` or `https://`); `mock://...` selects local logging and is required in mock builds |
-| `--endpoints-file <path>` | none | Relay URLs, one per line (blank lines and lines starting with `#` are skipped), in place of `--endpoint`. `SIGHUP` rereads the file (see "Relays at run time") |
+| `--endpoints-file <path>` | none | Relay URLs, one per line (blank lines are skipped; `#` at the start of a line or after a space starts a comment), in place of `--endpoint`. `SIGHUP` rereads the file (see "Relays at run time") |
 | `--namespace <ns>` | `live/ch1` | MOQT track namespace |
 | `--video <path>` | - | TS/M2TS source: seekable file, FIFO, or `/dev/stdin` |
 | `--audio <path>` | - | Alternate single-stream TS source path |

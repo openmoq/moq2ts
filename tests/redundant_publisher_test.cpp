@@ -1,3 +1,4 @@
+#include "cli/EndpointsFile.h"
 #include "publish/PathQueue.h"
 #include "publish/RedundantPublisher.h"
 
@@ -1125,6 +1126,25 @@ int main() {
                          std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(applyTook).count()) +
                          " ms");
         ok &= expect(book.at(1)->returned.load(), "runtime slow stop: path b's publish has ended");
+    }
+
+    // An --endpoints-file line: '#' at the start or after a space or a tab
+    // starts a comment; a '#' inside a URL stays.
+    {
+        using moq2ts::endpointsFileLine;
+        ok &= expect(endpointsFileLine(QStringLiteral("moqt://127.0.0.1:24433/moq-relay   # primary")) ==
+                         QStringLiteral("moqt://127.0.0.1:24433/moq-relay"),
+                     "endpoints file: an inline comment after spaces is dropped");
+        ok &= expect(endpointsFileLine(QStringLiteral("moqt://a.example:4433\t#b")) ==
+                         QStringLiteral("moqt://a.example:4433"),
+                     "endpoints file: an inline comment after a tab is dropped");
+        ok &= expect(endpointsFileLine(QStringLiteral("  # a relay")).isEmpty() &&
+                         endpointsFileLine(QStringLiteral("#moqt://a.example:4433")).isEmpty() &&
+                         endpointsFileLine(QStringLiteral("   ")).isEmpty(),
+                     "endpoints file: comment and blank lines are empty");
+        ok &= expect(endpointsFileLine(QStringLiteral("moqt://a.example:4433/relay#x")) ==
+                         QStringLiteral("moqt://a.example:4433/relay#x"),
+                     "endpoints file: a '#' inside the URL stays");
     }
 
     if (ok) {

@@ -35,6 +35,7 @@
 
 #include "app/PublishConfig.h"
 #include "app/PublisherMetrics.h"
+#include "cli/EndpointsFile.h"
 #include "media/LivePipeline.h"
 #include "publish/MoqxrPublisher.h"
 #include "publish/RedundantPublisher.h"
@@ -74,10 +75,10 @@ void logLine(std::FILE* stream, const char* tag, const QString& message) {
     std::fflush(stream);
 }
 
-// The relays of an --endpoints-file: one URL per line; blank lines and lines
-// that start with '#' are skipped. Empty, with error set, when the file cannot
-// be read, lists no relay, lists one twice, or lists a URL that a publish
-// would refuse.
+// The relays of an --endpoints-file: one URL per line; blank lines are
+// skipped, and '#' starts a comment (see endpointsFileLine). Empty, with
+// error set, when the file cannot be read, lists no relay, lists one twice,
+// or lists a URL that a publish would refuse.
 QStringList readEndpointsFile(const QString& path, QString* error) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -86,8 +87,8 @@ QStringList readEndpointsFile(const QString& path, QString* error) {
     }
     QStringList endpoints;
     for (const QByteArray& raw : file.readAll().split('\n')) {
-        const QString line = QString::fromUtf8(raw).trimmed();
-        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
+        const QString line = moq2ts::endpointsFileLine(QString::fromUtf8(raw));
+        if (line.isEmpty()) {
             continue;
         }
         // A line that is not a relay URL makes the whole file unusable.
@@ -587,9 +588,10 @@ int main(int argc, char** argv) {
                                                         "twice to publish the same Objects to two relays."),
              QStringLiteral("url"), QStringLiteral("mock://local"));
     addValue(QStringLiteral("endpoints-file"),
-             QStringLiteral("File of MOQ relay endpoints, one per line ('#' starts a comment), in place of "
-                            "--endpoint. SIGHUP rereads it: a relay added gets a new session, a relay removed "
-                            "loses its own, and the other sessions go on."),
+             QStringLiteral("File of MOQ relay endpoints, one per line ('#' at the start of a line or "
+                            "after a space starts a comment), in place of --endpoint. SIGHUP rereads it: a "
+                            "relay added gets a new session, a relay removed loses its own, and the other "
+                            "sessions go on."),
              QStringLiteral("path"));
     addValue(QStringLiteral("namespace"), QStringLiteral("MOQ track namespace."),
              QStringLiteral("ns"), QStringLiteral("live/ch1"));
