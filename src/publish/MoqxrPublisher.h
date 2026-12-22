@@ -28,6 +28,10 @@ class Publisher;
 
 namespace moq2ts {
 
+// Why a relay URL cannot be published to, or empty when it can, by the rules
+// of the publish itself. mock:// (the test transport) is always usable.
+QString endpointError(const QString& endpoint);
+
 // The Track Name of the catalog track: MSF -01 Section 5 makes it "catalog".
 inline constexpr char kCatalogTrackName[] = "catalog";
 
@@ -70,9 +74,17 @@ struct PublishedObject {
 // after a failed publish. Thread-safe.
 class PublishTotals {
 public:
+    // objects and bytes count from the start of the current publish.
     void recordPulled(std::int64_t objects, std::int64_t bytes) {
-        m_pulledObjects.store(objects, std::memory_order_relaxed);
-        m_pulledBytes.store(bytes, std::memory_order_relaxed);
+        m_pulledObjects.store(m_pulledObjectsBefore + objects, std::memory_order_relaxed);
+        m_pulledBytes.store(m_pulledBytesBefore + bytes, std::memory_order_relaxed);
+    }
+    // Before a new publish of the same output (a restarted path), whose
+    // counts start again from 0: the pulls of the earlier ones stay. Not
+    // while a publish records its pulls.
+    void startPublish() {
+        m_pulledObjectsBefore = m_pulledObjects.load(std::memory_order_relaxed);
+        m_pulledBytesBefore = m_pulledBytes.load(std::memory_order_relaxed);
     }
     void recordSent(std::int64_t objects, std::int64_t bytes) {
         m_sentObjects.store(objects, std::memory_order_relaxed);
@@ -125,6 +137,8 @@ public:
 private:
     std::atomic<std::int64_t> m_pulledObjects{0};
     std::atomic<std::int64_t> m_pulledBytes{0};
+    std::int64_t m_pulledObjectsBefore = 0;
+    std::int64_t m_pulledBytesBefore = 0;
     std::atomic<std::int64_t> m_sentObjects{-1};
     std::atomic<std::int64_t> m_sentBytes{-1};
     std::atomic<std::int64_t> m_observedObjects{-1};
@@ -152,6 +166,9 @@ public:
                                     std::atomic<bool>& running) = 0;
     virtual void stop() = 0;
     virtual bool connected() const = 0;
+    // Before a publish that starts a failed output again: its earlier failed
+    // connection attempts no longer count.
+    virtual void restart() {}
 };
 
 class MoqxrPublisher final : public QObject, public IMoqOutput {
@@ -168,6 +185,9 @@ public:
                             std::function<std::optional<PublishedObject>()> nextObject,
                             std::atomic<bool>& running) override;
     void stop() override;
+    // Resets the reconnection policy: the next publish gets the attempts of a
+    // new one. Not while a publish runs.
+    void restart() override;
     // What moqxr has sent so far over all the connections of this run, read
     // while the publish runs. False before any connection exists. Thread-safe.
     bool sentSoFar(int64_t& objects, int64_t& bytes) const;

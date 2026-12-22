@@ -12,6 +12,7 @@
 #include <mutex>
 #include <memory>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include "MoqxrPublisher.h"
@@ -31,11 +32,16 @@ namespace moq2ts {
 // A path that fails only logs: the publish fails once every path has failed.
 // One relay needs none of this, and the CLI then uses a MoqxrPublisher alone
 // (see needed()).
+//
+// A reloadable publisher (the CLI's --endpoints-file) takes one relay or more,
+// and applyEndpoints() adds and removes relays at run time without touching
+// the other paths. A path is known by an id that is never reused, and that
+// labels its log lines ("path=N").
 class RedundantPublisher final : public QObject, public IMoqOutput {
     Q_OBJECT
 public:
-    // Makes the output of path index. Tests replace the MoqxrPublishers with it.
-    using PathFactory = std::function<std::unique_ptr<IMoqOutput>(int index)>;
+    // Makes the output of path id. Tests replace the MoqxrPublishers with it.
+    using PathFactory = std::function<std::unique_ptr<IMoqOutput>(int id)>;
 
     // How long a path that waits for an Object waits before it checks for a
     // stop request.
@@ -60,8 +66,22 @@ public:
     // alone, as before.
     static bool needed(const PublishConfig& cfg) { return cfg.moqEndpoints.size() > 1; }
 
+    // Before connect(): one relay is enough, applyEndpoints() may change the
+    // relays, and the producer runs on while no path is left, so that a later
+    // applyEndpoints() can add one.
+    void setReloadable(bool reloadable) { m_reloadable = reloadable; }
+
     // Makes one path per relay of cfg.moqEndpoints, on the first call.
     bool connect(const PublishConfig& cfg) override;
+    // Makes the relays those of endpoints. A path whose relay is not listed
+    // ends at once, without finishing its open Group. A listed relay without a
+    // path gets a new one, which starts at the next Group of each track; if
+    // the path just removed for that relay has not ended yet, the new path
+    // waits for it, so that one relay never has two sessions for the
+    // namespace. The other paths are untouched. An empty list changes nothing.
+    // Returns a line for the log. Reloadable publishers only; not from a
+    // path's thread.
+    QString applyEndpoints(const QStringList& endpoints);
     bool publishLiveObjects(const PublishConfig& cfg,
                             const QString& mediaTrackName,
                             const QStringList& sideTrackNames,
@@ -78,22 +98,27 @@ public:
         m_idleTimeout = idle;
     }
 
-    int pathCount() const { return static_cast<int>(m_paths.size()); }
-    // Whether the relay of path index has accepted the namespace; false for a
-    // path whose output is not a MoqxrPublisher.
+    // The paths that publish now.
+    int pathCount() const;
+    // Their ids, in the order they were made; with removed set, the paths
+    // already removed too, for the lines printed at exit.
+    std::vector<int> pathIds(bool removed = false) const;
+    // Whether the relay of path id has accepted the namespace; false for a
+    // path whose output is not a MoqxrPublisher, or that is gone.
     bool pathNamespaceAccepted(int path) const;
-    // Reads whether path index is up (its relay has accepted the namespace in
-    // the current session) and returns the new state when it changed. Also
-    // samples the path's MoqxrPublisher, which counts its reconnections, so
-    // that the lines below have them with the metrics endpoint off. Called
-    // from the CLI's poll timer, on the thread that prints the lines below.
+    // Reads whether path id is up (its relay has accepted the namespace in
+    // the current session) and returns the new state when it changed; nothing
+    // for a path that is gone. Also samples the path's MoqxrPublisher, which
+    // counts its reconnections, so that the lines below have them with the
+    // metrics endpoint off. Called from the CLI's poll timer, on the thread
+    // that prints the lines below.
     std::optional<bool> observePathState(int path);
     // "path=N sent_objects=… sent_bytes=… dropped_objects=… dropped_bytes=…
     // queued_bytes=… state=up|down reconnects=…" for the periodic line, with
     // what moqxr has sent so far and the state observePathState() last saw.
     QString pathStatsFields(int path);
     // The fields of the aggregate [stats] and [final] lines, summed over the
-    // paths: "sent_objects=… sent_bytes=…" and "pulled_objects=… pulled_bytes=…
+    // paths, removed ones included: "sent_objects=… sent_bytes=…" and "pulled_objects=… pulled_bytes=…
     // sent_objects=… sent_bytes=…", in the format of a single relay. "unknown"
     // while no path has a sent count.
     QString statsFields();
@@ -103,12 +128,15 @@ public:
     // line printed at exit.
     QString pathFinalFields(int path) const;
 
-    // The /metrics figures of path index: its MoqxrPublisher's (see
+    // The /metrics figures of path id: its MoqxrPublisher's (see
     // MoqxrPublisher::fillPathMetrics), what it pulled, and its queue.
     void fillPathMetrics(int path, PathMetrics& out) const;
-    // The MoqxrPublisher of path index, null for a test path. The paths
-    // exist once connect() has run.
+    // The MoqxrPublisher of path id, null for a test path or a path that is
+    // gone. The first paths exist once connect() has run; pathAdded() tells
+    // of the later ones. A removed path frees it: only connect to its signals.
     MoqxrPublisher* pathPublisher(int path) const;
+    // MoqxrPublisher::sample() of every path that publishes, from any thread.
+    void samplePaths() const;
 
 signals:
     // A path's state carries its "path=N" label.
@@ -118,6 +146,10 @@ signals:
     // As MoqxrPublisher::groupOpened, once for all the paths: when the first
     // path opens the Group. Emitted from a path's thread.
     void groupOpened(const QString& track, qulonglong groupId);
+    // A path added by applyEndpoints(), before it publishes; publisher is null
+    // for a test path. Emitted with the paths locked: a slot must not call
+    // this publisher back.
+    void pathAdded(int id, MoqxrPublisher* publisher);
 
 private:
     std::mutex m_groupMutex;
@@ -125,8 +157,11 @@ private:
     struct Path {
         explicit Path(std::int64_t queueBytes)
             : queue(queueBytes) {}
+        int id = 0;
         QString endpoint;
-        std::unique_ptr<IMoqOutput> output;
+        // Shared, so that a stop outside m_pathsMutex keeps it alive; released
+        // once a removed path has ended (its totals stay).
+        std::shared_ptr<IMoqOutput> output;
         // output, when it is a MoqxrPublisher.
         MoqxrPublisher* moqxr = nullptr;
         PathQueue queue;
@@ -136,16 +171,49 @@ private:
         // lines are moqxr->reconnects(), as in /metrics; state's own count
         // only stands in for a path whose output is not a MoqxrPublisher.
         PathState state;
+        // moqxr->reconnects() when a removed path was freed, for its [final] line.
+        std::optional<std::uint64_t> finalReconnects;
         // The path's publish of the current call has ended, and how.
         std::atomic<bool> done{false};
         std::atomic<bool> ok{false};
+        // Runs the path's publish of the current call.
+        std::thread thread;
+        // A removed path's stop, which may wait for its relay: it runs here so
+        // that applyEndpoints() returns at once. stopped is its last step.
+        std::thread stopper;
+        std::atomic<bool> stopped{false};
+    };
+    using PathPtr = std::shared_ptr<Path>;
+
+    // The publish under way, for a path that joins it. Under m_pathsMutex.
+    struct Session {
+        bool active = false;
+        PublishConfig cfg;
+        QString mediaTrackName;
+        QStringList sideTrackNames;
+        // The latest catalog: the call's, or a later one the producer pushed.
+        QByteArray catalog;
+        std::atomic<bool>* running = nullptr;
+        // The Group of the last media Object pushed on each track.
+        std::map<QString, std::uint64_t> lastGroup;
     };
 
-    std::unique_ptr<Path> makePath(int index, const QString& endpoint);
-    // cfg for path index: its relay only.
-    PublishConfig pathConfig(const PublishConfig& cfg, int index) const;
-    // Waits until every path has ended, stopping one that holds up the end.
-    void waitForPaths();
+    PathPtr makePath(int id, const QString& endpoint);
+    // cfg for a path: its relay only.
+    static PublishConfig pathConfig(const PublishConfig& cfg, const QString& endpoint);
+    // The rest take m_pathsMutex held. addPathLocked makes a path for
+    // endpoint, started at once when a publish is under way.
+    void addPathLocked(const QString& endpoint);
+    // Opens the path's session if need be and starts its thread.
+    void startPathLocked(const PathPtr& path);
+    // Moves the removed paths that have ended to m_retired, and starts the
+    // paths that waited for them.
+    void reapLocked();
+    // A path made, removed, or ended, by id; null when unknown.
+    const Path* findLocked(int id) const;
+    // Waits until every path of paths has ended, stopping one that holds up
+    // the end.
+    void waitForPaths(const std::vector<PathPtr>& paths);
 
     PathFactory m_factory;
     std::int64_t m_queueBytes = kPathQueueBytes;
@@ -155,9 +223,22 @@ private:
     std::chrono::milliseconds m_closeDelay{0};
     // The endpoints the paths were made for.
     QStringList m_endpoints;
-    // Made by the first connect(), on the thread that owns this object. A
-    // later connect() must name the same endpoints.
-    std::vector<std::unique_ptr<Path>> m_paths;
+    bool m_reloadable = false;
+    // Guards everything below. The producer holds it while it pushes an
+    // Object to every path (pushes never wait).
+    mutable std::mutex m_pathsMutex;
+    // The paths that publish. Made by the first connect(); a later connect()
+    // of a publisher that is not reloadable must name the same endpoints.
+    std::vector<PathPtr> m_paths;
+    // Removed paths whose publish has not ended yet, then those that have.
+    std::vector<PathPtr> m_retiring;
+    std::vector<PathPtr> m_retired;
+    // The relays of the last applyEndpoints(), and those of them that wait
+    // for their old path to end.
+    QStringList m_wanted;
+    QStringList m_deferred;
+    int m_nextId = 0;
+    Session m_session;
     std::atomic<bool> m_connected{false};
 };
 

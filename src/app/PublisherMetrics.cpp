@@ -68,13 +68,22 @@ void PublisherMetrics::watch(MoqxrPublisher& publisher, RedundantPublisher* redu
         return;
     }
     // Each path counts its own pulls (RedundantPublisher's totals); the
-    // newest pull of any path dates the track.
-    for (int path = 0; path < redundant->pathCount(); ++path) {
+    // newest pull of any path dates the track. A path added later is followed
+    // as it is added.
+    for (const int path : redundant->pathIds()) {
         if (MoqxrPublisher* pathPublisher = redundant->pathPublisher(path)) {
             followPulls(*pathPublisher, false);
             followTracks(*pathPublisher);
         }
     }
+    QObject::connect(redundant, &RedundantPublisher::pathAdded, redundant,
+                     [followPulls, followTracks](int, MoqxrPublisher* pathPublisher) {
+                         if (pathPublisher != nullptr) {
+                             followPulls(*pathPublisher, false);
+                             followTracks(*pathPublisher);
+                         }
+                     },
+                     Qt::DirectConnection);
     QObject::connect(redundant, &RedundantPublisher::groupOpened, redundant,
                      [this](const QString& track, qulonglong) { recordGroupOpened(track); }, Qt::DirectConnection);
 }
@@ -113,11 +122,7 @@ void PublisherMetrics::setMediaTotals(std::int64_t objects, std::int64_t bytes) 
 
 void PublisherMetrics::sample() const {
     if (m_redundant != nullptr) {
-        for (int path = 0; path < m_redundant->pathCount(); ++path) {
-            if (const MoqxrPublisher* pathPublisher = m_redundant->pathPublisher(path)) {
-                pathPublisher->sample();
-            }
-        }
+        m_redundant->samplePaths();
     } else if (m_publisher != nullptr) {
         m_publisher->sample();
     }
@@ -135,7 +140,7 @@ MetricsInputs PublisherMetrics::collect() const {
     in.uptimeSeconds = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - m_startSteady).count());
     if (m_redundant != nullptr) {
-        for (int path = 0; path < m_redundant->pathCount(); ++path) {
+        for (const int path : m_redundant->pathIds()) {
             PathMetrics metrics;
             m_redundant->fillPathMetrics(path, metrics);
             in.paths.push_back(std::move(metrics));

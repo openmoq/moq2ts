@@ -60,6 +60,7 @@ Binaries: `build/moq2ts-cli` (real) or `build-mock/moq2ts-cli` (mock).
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--endpoint <url>` | `mock://local` | MOQT relay URL (`moqt://` or `https://`); `mock://...` selects local logging and is required in mock builds |
+| `--endpoints-file <path>` | none | Relay URLs, one per line (blank lines are skipped; `#` at the start of a line or after a space starts a comment), in place of `--endpoint`. `SIGHUP` rereads the file (see "Relays at run time") |
 | `--namespace <ns>` | `live/ch1` | MOQT track namespace |
 | `--video <path>` | - | TS/M2TS source: seekable file, FIFO, or `/dev/stdin` |
 | `--audio <path>` | - | Alternate single-stream TS source path |
@@ -118,6 +119,36 @@ the state every 200 ms and prints `[conn] path=N up` or `[conn] path=N down` on
 stdout when it changes, so a session shorter than that may go unseen. The
 `[final]` line gives the state last seen before the stop. Warnings about a
 path's reconnections start with `path=N:`.
+
+## Relays at run time
+
+With `--endpoints-file`, moq2ts reads the relays from the file at start, and
+again on each `SIGHUP`. A reload applies the difference and leaves the other
+sessions untouched:
+
+- A relay added gets a new path with a new number (`path=N`, never reused). It
+  starts at the next Group of each track, after the latest catalog.
+- A relay removed loses its path at once, without finishing its open Group. Its
+  `[final]` line still prints at exit.
+- A relay listed again while its old session still closes gets its new path
+  once the old one has ended.
+- A relay still listed whose path has failed gets that path restarted, at the
+  next Group. A healthy path is untouched.
+- A file that cannot be read, names no relay, names one twice, or has a line
+  that is not a usable relay URL (a scheme, then `host:port` with a port from 1
+  to 65535) changes nothing. At start, such a file stops moq2ts.
+- A relay is matched by its exact URL: a change of case or a trailing slash
+  removes the old path and adds a new one.
+
+To change the file, write a new one and rename it over the old one, so that a
+reload never reads a file half written.
+
+Each reload logs one `[conn]` line with the relays added, removed, waiting, and
+restarted. With the file, moq2ts uses the multi-relay paths even for one relay, so the
+`[stats]` and `[final]` lines carry `path=N` lines. While no path is left (every
+relay failed), moq2ts keeps reading its source, so that a relay added later
+gets Objects. Without the file, `SIGHUP` ends the process as before. On a platform without
+`SIGHUP` (Windows), moq2ts refuses `--endpoints-file` at start.
 
 About once per second, a live source prints a `[stats]` line on stdout with the
 media totals `objects`, `bytes`, and `groups`, and `sent_objects` and
