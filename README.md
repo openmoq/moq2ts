@@ -32,7 +32,8 @@ request (see the [Build workflow](.github/workflows/build.yml)):
 - **Linux** — `moq2ts-publisher-linux-x86_64.AppImage` (self-contained; `chmod +x`
   and run) and `moq2ts-cli-linux-x86_64.AppImage`, the command-line publisher
 - **macOS** — `moq2ts-publisher-macos.zip` (a bundled `.app`; the command-line
-  publisher is `moq2ts-publisher.app/Contents/MacOS/moq2ts-cli`)
+  publisher is `moq2ts-publisher.app/Contents/MacOS/moq2ts-cli`). A release has no
+  macOS asset when that build fails or gets no runner
 - **Windows** — `moq2ts-publisher-windows.zip` (the `.exe` and `moq2ts-cli.exe`
   with their Qt and codec DLLs). The Windows build is off by default: start the
   workflow by hand with `windows` set, or set the repository variable
