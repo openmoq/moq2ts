@@ -51,6 +51,9 @@ RUN set -eu; . /moq5/.deps/picoquic-ci/picoquic_deps.env; \
 FROM ${UBUNTU} AS tools
 ARG TSDUCK_VERSION=3.45-4798
 ARG TSDUCK_SHA256=0023689f76e75b64e45253771208bcf8ca95b91fbfd0900da097c729f3c39fde
+# Once a newer TSDuck is out, tsp prints a notice about it, which check-ts.py
+# counts as a continuity error. The runtime image inherits this too.
+ENV TSDUCK_NO_VERSION_CHECK=1
 RUN set -eu; apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates curl ffmpeg python3; \
     deb=/tmp/tsduck.deb; \
