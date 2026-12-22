@@ -356,9 +356,11 @@ jobs:
     needs: [linux, macos, windows]
     runs-on: ubuntu-24.04
     # Windows is optional (see its job): a skipped Windows build still releases.
+    # So is macOS: its job is cancelled when GitHub has no runner for it, and
+    # the release then has no macOS asset.
     if: >-
       ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v')
-      && needs.linux.result == 'success' && needs.macos.result == 'success'
+      && needs.linux.result == 'success'
       && contains(fromJSON('["success","skipped"]'), needs.windows.result) }}
     steps:
       - uses: actions/download-artifact@v5
